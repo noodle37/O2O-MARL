@@ -1,0 +1,92 @@
+# OVMSE paper protocol on 6h_vs_8z (SMAC, "super hard"), CFCQL Medium.
+#
+# This is the OVMSE algorithm itself (arXiv:2410.19450): offline CFCQL
+# pretraining, then online fine-tuning that keeps the Offline Value Memory
+# (OVM) target and uses the paper's decentralized sequential exploration.
+# No MaROAD / MaCal-QL / other method is involved.
+#
+# Protocol, verified against OVMSE arXiv:2410.19450 v3 Appendix A/B.1 and
+# this repo's 5m_vs_6m alignment (documentation/ovmse_5m_vs_6m_alignment.md):
+#   - 6h_vs_8z uses the CFCQL Medium dataset; the paper fine-tunes it for
+#     3M environment steps (2s3z / 3s5z use 1M, 5m_vs_6m / 6h_vs_8z use 3M).
+#   - Adam, lr 1e-3, batch 128, batch_size_run 8, target update every 200,
+#     grad-norm clip 10, gamma 0.99, TD(lambda) 0.6.
+#   - Offline: CFCQL moderate-lambda, softmax_temp 0.5, cql_weight 50,
+#     num_ood_actions 100, behaviour budget 500k filled steps,
+#     mixing_ratio 0.1, lambda_memory 1.0 -> 0.1 annealed over 200k,
+#     10M offline training steps.
+#   - Online: OVM target retained (transfer.mode=ovmse -> system.use_ovm),
+#     online CQL weight 0, eps 1.0 -> 0.05 over 100k, 3M environment steps.
+#   - Evaluation: greedy (eps=0), 32 episodes every 10k steps, plus the
+#     paper's final 640-episode evaluation (scripts/eval_640.py).
+#
+# sequential_explore: true is REQUIRED for the paper's Sequential Exploration
+# (exactly one explorer per step, the others act greedily).  The code default
+# is false (training/online.py: cfg["system"].get("sequential_explore", False)),
+# which degenerates to independent eps/N epsilon-greedy and is the "SE alone"
+# ablation instead of full OVMSE.  It only affects the online phase; the
+# offline phase never sets it, so the offline CFCQL stage is unaffected.
+#
+# Paths below are placeholders for seed 1; the launcher overrides
+# checkpoint_dir / behaviour_cache_dir / checkpoint_path / log_path per seed.
+system_name: "OVMSE 6h_vs_8z Medium"
+seed: 1
+wandb_project: og-marl
+phase: offline
+t_max: 10000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/ovmse_6h_vs_8z_3seeds_20261106/seed1/offline
+behaviour_cache_dir: checkpoints/ovmse_6h_vs_8z_3seeds_20261106/seed1/offline/behaviour
+checkpoint_path: checkpoints/ovmse_6h_vs_8z_3seeds_20261106/seed1/offline/ovmse_paper_seed1_best.pt
+log_path: checkpoints/ovmse_6h_vs_8z_3seeds_20261106/seed1/offline/offline.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 6h_vs_8z
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  softmax_temp: 0.5
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  online_cql_weight: 0.0
+  mixing_ratio: 0.1
+  lambda_memory_end: 0.1
+  lambda_anneal_steps: 200000
+  use_ovm: false
+  sequential_explore: true
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 3000000
+  use_ovm: true
+
+transfer:
+  mode: ovmse
+
+# Fixed evaluation seed: a dedicated env used only for evaluation, so every
+# seed is scored on exactly the same episodes at the same t_env.
+eval_env_seed: 424242

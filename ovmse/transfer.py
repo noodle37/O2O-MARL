@@ -24,6 +24,10 @@ TRANSFER_MODES = frozenset(
         "none",
         "scratch",
         "fsr",
+        "dskt",
+        "dpd",
+        "crp",
+        "damt",
     }
 )
 

@@ -25,6 +25,8 @@ def evaluate(
     returns = []
     wins = []
     traces: List[Dict[str, Any]] = []
+    joint_match_steps = 0
+    joint_total_steps = 0
     for _ in range(n_episodes):
         learner.reset_eval_hidden()
         obs, info = env.reset()
@@ -63,6 +65,12 @@ def evaluate(
             ep_ret += reward
             if "battle_won" in info:
                 won = bool(info["battle_won"])
+            # Joint-level agreement with the frozen offline policy: a step counts as a
+            # match only when *every* agent plays the offline greedy action.  The
+            # per-agent rate is logged separately as evaluation/greedy_action_disagree_rate.
+            joint_total_steps += 1
+            if int(trace.get("n_disagree", 0)) == 0 and trace.get("n_agents", 0):
+                joint_match_steps += 1
             done = all(terminal.values()) or all(trunc.values())
         returns.append(ep_ret)
         if won is not None:
@@ -84,6 +92,12 @@ def evaluate(
     }
     if wins:
         logs["evaluation/win_rate"] = float(np.mean(wins))
+    if joint_total_steps > 0:
+        # How much of the offline *joint* prior is still played by the current policy.
+        # With per-agent agreement (1 - delta) the joint agreement decays like
+        # (1 - delta)^M, i.e. the offline joint knowledge evaporates exponentially
+        # in the number of agents.
+        logs["evaluation/joint_action_match_rate"] = float(joint_match_steps / joint_total_steps)
     if return_episodes:
         logs["evaluation/episode_returns"] = [float(x) for x in returns]
     if traces:

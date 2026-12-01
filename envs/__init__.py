@@ -52,6 +52,10 @@ def get_environment(
         from envs.rware_alberdice import RWAREAlberDICE
 
         return RWAREAlberDICE(scenario)
+    elif env_name == "grid_sync":
+        from envs.grid_sync import GridSync
+
+        return GridSync(scenario, seed=seed)
     else:
         raise ValueError("Environment not recognised.")
 

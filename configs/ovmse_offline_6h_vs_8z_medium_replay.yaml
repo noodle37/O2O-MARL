@@ -1,0 +1,87 @@
+# OVMSE paper protocol OFFLINE pretraining on 6h_vs_8z, CFCQL Medium-Replay.
+#
+# This is the offline stage that the MaROAD online phase starts from on
+# Medium-Replay (configs/road_6h_vs_8z_medium_replay.yaml).  The offline
+# protocol is the one verified against OVMSE arXiv:2410.19450 v3 Appendix A/B.1
+# and used for 6h_vs_8z Medium in configs/ovmse_6h_vs_8z_medium.yaml; only the
+# vault quality (Medium -> Medium-Replay) and the output paths differ.
+#
+# Protocol:
+#   - 6h_vs_8z ("super hard" SMAC map), CFCQL Medium-Replay dataset
+#     (vaults/cfcql/smac_v1/6h_vs_8z.vlt/Medium-Replay).
+#   - Adam, lr 1e-3, batch 128, batch_size_run 8, target update every 200,
+#     grad-norm clip 10, gamma 0.99, TD(lambda) 0.6.
+#   - CFCQL: moderate-lambda, softmax_temp 0.5, cql_weight 50,
+#     num_ood_actions 100, behaviour budget 500k filled steps,
+#     lambda_memory annealed 1.0 -> 0.05 over 200k, 10M offline steps.
+#
+# lambda_memory_end: 0.05 follows this repo's Medium-Replay convention
+# (documentation/framework_overview.md sec. 7.3: Medium-Replay overrides
+# system.mixing_ratio=0.0 and system.lambda_memory_end=0.05).  The 6h_vs_8z
+# Medium config uses 0.1; the paper's own value for 6h_vs_8z Medium-Replay is
+# not documented here, so the repo-wide Medium-Replay convention is used.
+# This only affects the offline CFCQL pretraining (the OVM target annealing);
+# it is inert for MaROAD's online phase, which runs transfer.mode: full_td.
+#
+# NOTE: no sequential_explore here.  That flag only matters for the OVMSE
+# online phase (the paper's decentralized sequential exploration); MaROAD's
+# online phase is plain QMIX TD and lives in its own config.
+#
+# Paths below are placeholders for seed 1; the launcher overrides
+# checkpoint_dir / behaviour_cache_dir / checkpoint_path / log_path per seed.
+system_name: "OVMSE offline 6h_vs_8z Medium-Replay"
+seed: 1
+wandb_project: og-marl
+phase: offline
+t_max: 10000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/road_6h_vs_8z_medium_replay_3seeds_20261106/seed1/offline
+behaviour_cache_dir: checkpoints/road_6h_vs_8z_medium_replay_3seeds_20261106/seed1/offline/behaviour
+checkpoint_path: checkpoints/road_6h_vs_8z_medium_replay_3seeds_20261106/seed1/offline/ovmse_paper_seed1_best.pt
+log_path: checkpoints/road_6h_vs_8z_medium_replay_3seeds_20261106/seed1/offline/offline.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 6h_vs_8z
+  dataset: Medium-Replay
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  softmax_temp: 0.5
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  online_cql_weight: 0.0
+  mixing_ratio: 0.1
+  lambda_memory_end: 0.05
+  lambda_anneal_steps: 200000
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 3000000
+  use_ovm: true
+
+transfer:
+  mode: ovmse

@@ -1,0 +1,79 @@
+# DAMT-QMIX on 5m_vs_6m (Medium): online arm.
+#
+# All transfer-family arms share ONE frozen offline teacher, so the only thing
+# that differs between them is the transfer mechanism itself.
+#
+# Teacher : checkpoints/dare_o2o_20261115/5m_vs_6m/offline/ovmse_paper_seed1_best.pt
+#           (the OVMSE offline checkpoint; reused as-is, not retrained)
+# Budget  : online 3,000,000 env steps -- the same as the OVMSE online run.
+# Protocol: 5m_vs_6m / cfcql vault Medium, seed 1, 32-episode greedy
+#           evaluation every 10,000 env steps.
+system_name: "damt 5m_vs_6m"
+learner_type: damt
+seed: 1
+wandb_project: og-marl
+phase: online
+t_max: 10000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/transfer_family_5m_vs_6m/damt/seed1
+checkpoint_path: checkpoints/dare_o2o_20261115/5m_vs_6m/offline/ovmse_paper_seed1_best.pt
+log_path: checkpoints/transfer_family_5m_vs_6m/damt/seed1/online.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  # The transfer learners take no offline episode in the TD batch: the offline
+  # buffer feeds the preference transfer loss only.
+  mixing_ratio: 0.0
+  online_cql_weight: 0.0
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  # The vault stays in RAM and only the sampled batch moves to the GPU, so
+  # two arms fit on one card.
+  data_device: cpu
+  device: cuda
+
+damt:
+  lambda_ind: 1.0
+  lambda_team: 1.0
+  conf_temp: 1.0
+  behav_temp: 1.0
+  rank_temp: 1.0
+  # Same amount of offline data per update as the TD loss sees online data.
+  transfer_batch_size: 128
+  # Temperature of the adaptive margin softplus.
+  margin_temp: 1.0
+  # Upper bound on the margin the online network is asked to reproduce.
+  margin_cap: 4.0
+  # Multi-agent coordination candidates in the team candidate set.
+  n_coord_cand: 5
+  eps: 1.0e-6
+
+online:
+  t_max: 3000000
+  test_interval: 10000
+
+transfer:
+  mode: damt
+  load_offline_nets: true

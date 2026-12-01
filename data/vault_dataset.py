@@ -68,6 +68,27 @@ class EpisodeDataset:
         self.device = obs.device
         self.n_episodes = int(obs.shape[0])
 
+    def sample_indices(
+        self,
+        indices,
+        device: Optional[str | torch.device] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Build a batch from an explicit list of episode indices."""
+        idx_t = torch.as_tensor(np.asarray(indices), device=self.device, dtype=torch.long)
+        batch = {
+            "obs": self.obs.index_select(0, idx_t),
+            "actions": self.actions.index_select(0, idx_t),
+            "state": self.state.index_select(0, idx_t),
+            "avail_actions": self.avail_actions.index_select(0, idx_t),
+            "reward": self.reward.index_select(0, idx_t),
+            "terminated": self.terminated.index_select(0, idx_t),
+            "filled": self.filled.index_select(0, idx_t),
+        }
+        if device is not None:
+            target = torch.device(device)
+            batch = {key: value.to(target) for key, value in batch.items()}
+        return batch
+
     def sample(
         self,
         batch_size: int,

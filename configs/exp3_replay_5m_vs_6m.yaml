@@ -1,0 +1,76 @@
+# Experiment 3: replay-selection arms on 5m_vs_6m (cfcql Medium).
+#
+# All arms start from the SAME offline teacher and share the online protocol,
+# the interaction budget, the evaluation grid and the update rule.  The only
+# thing that differs is which offline fragments enter a batch, selected by the
+# `replay_selection` block below.
+#
+# Arms (the launcher overrides replay_selection.mode and the paths):
+#   uniform        the current code path (uniform offline sampling)
+#   per_action     fragment weight = teacher's action margin over the fragment
+#   history_window fragment weight = the same margin over the equal-length window
+#   pattern        fragment weight = the current policy's frequency of the
+#                  fragment's learned coordination pattern
+#   no_offline     mixing_ratio = 0 (reference bound)
+system_name: "exp3_replay 5m_vs_6m"
+seed: 1
+wandb_project: og-marl
+phase: online
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/exp3_replay_arms/uniform/seed1
+checkpoint_path: checkpoints/dare_o2o_20261115/5m_vs_6m/offline/ovmse_paper_seed1_best.pt
+log_path: logs/exp3_replay_arms/uniform/seed1/online.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  softmax_temp: 0.5
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  online_cql_weight: 0.0
+  mixing_ratio: 0.5
+  lambda_memory_end: 0.1
+  lambda_anneal_steps: 200000
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+
+online:
+  t_max: 3000000
+  use_ovm: true
+
+transfer:
+  mode: ovmse
+
+replay_selection:
+  mode: uniform
+  weights_path: logs/exp3_replay_arms/weights/per_action.npz
+  pattern_path: logs/exp3_replay_arms/weights/pattern.npz
+  pattern_ids_path: logs/exp3_replay_arms/weights/pattern_ids.npz
+  observe_every: 50
+  observe_episodes: 200

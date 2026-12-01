@@ -9,7 +9,7 @@ reports, per arm:
 * the mechanism diagnostics (team regret, retention gate, offline action
   agreement) and how they move over training.
 
-The baseline arms (ovmse / sapr / ackf / ...) are read with the same parser so
+The baseline arms (ovmse / sapr / ...) are read with the same parser so
 that every arm sits in one table.
 """
 

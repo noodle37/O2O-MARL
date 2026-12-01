@@ -1,0 +1,68 @@
+# MaCal-QL on 2s3z, CFCQL Medium. Complete offline-to-online (one config for
+# both phases, so the two phases share every hyperparameter).
+#
+# Algorithm: MaCal-QL (Cal-QL calibrated conservatism on the joint QMIX Q_tot),
+# see documentation/macal_ql_implementation_and_correctness.md. The algorithm
+# hyper-parameters are copied verbatim from the existing MaCal-QL arm on
+# 5m_vs_6m (configs/macal_5m_vs_6m_medium.yaml): k=10 candidates, dual alpha
+# with target action gap 0.8, mixing_ratio 0.1, eps 1.0 -> 0.05 over 100k.
+#
+# Map-specific protocol (2s3z), identical to the OVMSE / MaROAD / MaSO2 arms on
+# this map (configs/2s3z.yaml, configs/road_2s3z.yaml, configs/so2_2s3z.yaml):
+#   - batch_size_run 2, target update every 50 episodes, grad-norm clip 1.0
+#   - offline 3M steps, online 1M env steps
+#
+# Structure:
+#   phase=offline -> 3M offline steps, writes macal_ql_seed<N>_best.pt
+#   phase=online  -> 1M online steps from THIS run's own offline weights
+#                    (transfer.mode: none keeps the Q heads untouched)
+system_name: "MaCal-QL 2s3z Medium"
+learner_type: macal_ql
+seed: 1
+wandb_project: og-marl
+phase: offline
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 2
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/macal_2s3z_2seeds_20261107/seed1/offline
+checkpoint_path: checkpoints/macal_2s3z_2seeds_20261107/seed1/offline/macal_ql_seed1_best.pt
+log_path: checkpoints/macal_2s3z_2seeds_20261107/seed1/offline/offline.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 2s3z
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  grad_norm_clip: 1.0
+  target_update_interval: 50
+  add_agent_id_to_obs: true
+  num_ood_actions: 10
+  cql_weight: 1.0
+  dual_alpha: true
+  target_action_gap: 0.8
+  alpha_lr: 0.0001
+  alpha_init: 1.0
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  mixing_ratio: 0.1
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 1000000
+  test_interval: 10000
+
+transfer:
+  mode: none

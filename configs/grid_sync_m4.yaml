@@ -1,0 +1,67 @@
+# Cooperative Beacon (grid_sync): controlled O2O experiment that isolates the
+# effect of the number of agents M.  Everything except M is identical across
+# the grid_sync_m* configs: same task, same grid, same episode limit, same
+# offline dataset size, same behaviour policy, same learner and same budgets.
+#
+# M = 1 is the single-agent O2O RL control and runs through the exact same
+# code path as the multi-agent arms.
+system_name: "ovmse_paper grid_sync_m4"
+seed: 1
+phase: offline
+# Budgets are counted in gradient updates, not env steps: episode length grows
+# with M (the team is only complete when the last agent arrives), so counting
+# env steps would silently give the larger-M arms a different budget.
+count_updates: true
+t_max: 1500
+buffer_size: 200
+batch_size: 64
+batch_size_run: 8
+test_interval: 150
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/grid_sync/m4/offline
+behaviour_cache_dir: checkpoints/grid_sync/m4/offline/behaviour
+checkpoint_path: checkpoints/grid_sync/m4/offline/ovmse_paper_seed1_best.pt
+log_path: checkpoints/grid_sync/m4/offline/offline.jsonl
+
+task:
+  source: local
+  env: grid_sync
+  scenario: m4
+  dataset: scripted
+  dataset_path: data/grid_sync/m4/offline.npz
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: false
+  cql_weight: 1.0
+  softmax_temp: 0.5
+  num_ood_actions: 32
+  max_behaviour_filled_steps: 200000
+  online_cql_weight: 0.0
+  mixing_ratio: 0.0
+  lambda_memory_end: 0.1
+  lambda_anneal_steps: 20000
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 40
+  device: cuda
+
+online:
+  t_max: 300
+  use_ovm: true
+  test_interval: 50
+
+transfer:
+  mode: ovmse

@@ -8,11 +8,14 @@ from typing import Any, Dict
 
 import torch
 
-from ackf.learner import ACKFLearner
 from dare.learner import DareLearner
 from data.vault_dataset import EpisodeDataset, load_episode_dataset_from_vault
 from data.vault_download import download_and_unzip_vault
 from enoto.learner import ENOTOLearner
+from crp.learner import CRPLearner
+from damt.learner import DAMTLearner
+from dpd.learner import DPDLearner
+from dskt.learner import DSKTLearner
 from envs import get_environment
 from fsr.learner import FSRLearner
 from macal.learner import MaCalQLLearner
@@ -26,6 +29,18 @@ from uot.learner import UOTLearner
 from uot.support import RecordedJoints, StateSupport
 from utils.logger import JsonlLogger, WandbLogger
 from utils.paths import VAULT_DIR
+
+# The dual-level transfer family: one frozen offline teacher, one trainable
+# online QMIX, and an algorithm-specific selective transfer of offline
+# preferences.  Each scheme owns its own package, its own selection weights
+# and its own transfer losses; the shared plumbing lives in
+# qmix/dual_level.py.
+_TRANSFER_LEARNER_TYPES: Dict[str, type] = {
+    "dskt": DSKTLearner,
+    "dpd": DPDLearner,
+    "crp": CRPLearner,
+    "damt": DAMTLearner,
+}
 
 
 def _build_qmix_cql(
@@ -76,6 +91,8 @@ def _build_qmix_cql(
         support_softmax_temp=float(sys_cfg.get("support_softmax_temp", 1.0)),
         ovm_diag_train_stats=bool(sys_cfg.get("ovm_diag_train_stats", True)),
         ovm_diag_stride=int(sys_cfg.get("ovm_diag_stride", 4)),
+        preference_protection_weight=float(sys_cfg.get("preference_protection_weight", 0.0)),
+        preference_protection_margin=float(sys_cfg.get("preference_protection_margin", 0.0)),
         device=str(sys_cfg.get("device", "cuda")),
         **kwargs,
     )
@@ -224,35 +241,6 @@ def build_learner(cfg: Dict[str, Any], dataset: EpisodeDataset) -> QMIXBase:
                 "n_upc": int(so2.get("n_upc", 10)),
             },
         )
-    if learner_type == "ackf":
-        action_mode = str((cfg.get("task") or {}).get("action_mode", "discrete")).lower()
-        if action_mode != "discrete" or s.action_continuous:
-            raise ValueError("ACKF supports discrete actions only")
-        ackf = cfg.get("ackf") or {}
-        lr = float(sys_cfg.get("learning_rate", 1e-3))
-        return ACKFLearner(
-            n_agents=s.n_agents,
-            n_actions=s.n_actions,
-            obs_dim=s.obs_dim,
-            state_dim=s.state_dim,
-            recurrent_layer_dim=int(sys_cfg.get("recurrent_layer_dim", 64)),
-            mixer_embed_dim=int(sys_cfg.get("mixer_embed_dim", 32)),
-            mixer_hyper_dim=int(sys_cfg.get("mixer_hyper_dim", 64)),
-            learning_rate=lr,
-            gamma=float(sys_cfg.get("discount", 0.99)),
-            td_lambda=float(sys_cfg.get("td_lambda", 0.6)),
-            grad_norm_clip=float(sys_cfg.get("grad_norm_clip", 10.0)),
-            target_update_interval=int(sys_cfg.get("target_update_interval", 200)),
-            batch_size_run=int(cfg.get("batch_size_run", 1)),
-            add_agent_id_to_obs=bool(sys_cfg.get("add_agent_id_to_obs", True)),
-            variant=str(ackf.get("variant", "full")),
-            adapter_hidden_dim=int(ackf.get("adapter_hidden_dim", 64)),
-            adapter_init_std=float(ackf.get("adapter_init_std", 1e-2)),
-            gate_init=float(ackf.get("gate_init", 0.1)),
-            gate_lr_scale=float(ackf.get("gate_lr_scale", 0.1)),
-            norm_eps=float(ackf.get("norm_eps", 1e-5)),
-            device=str(sys_cfg.get("device", "cuda")),
-        )
     if learner_type == "fsr":
         fsr = cfg.get("fsr") or {}
         return FSRLearner(
@@ -306,6 +294,31 @@ def build_learner(cfg: Dict[str, Any], dataset: EpisodeDataset) -> QMIXBase:
             logp_max_rows=int(fsr.get("logp_max_rows", 2048)),
             shape_max_rows=int(fsr.get("shape_max_rows", 256)),
             t_embed_frequencies=int(fsr.get("t_embed_frequencies", 8)),
+        )
+    if learner_type == "dskt":
+        dskt = cfg.get("dskt") or {}
+        return DSKTLearner(
+            n_agents=s.n_agents,
+            n_actions=s.n_actions,
+            obs_dim=s.obs_dim,
+            state_dim=s.state_dim,
+            recurrent_layer_dim=int(sys_cfg.get("recurrent_layer_dim", 64)),
+            mixer_embed_dim=int(sys_cfg.get("mixer_embed_dim", 32)),
+            mixer_hyper_dim=int(sys_cfg.get("mixer_hyper_dim", 64)),
+            learning_rate=float(sys_cfg.get("learning_rate", 1e-3)),
+            gamma=float(sys_cfg.get("discount", 0.99)),
+            td_lambda=float(sys_cfg.get("td_lambda", 0.6)),
+            grad_norm_clip=float(sys_cfg.get("grad_norm_clip", 10.0)),
+            target_update_interval=int(sys_cfg.get("target_update_interval", 200)),
+            batch_size_run=int(cfg.get("batch_size_run", 1)),
+            add_agent_id_to_obs=bool(sys_cfg.get("add_agent_id_to_obs", True)),
+            lambda_ind=float(dskt.get("lambda_ind", 1.0)),
+            lambda_team=float(dskt.get("lambda_team", 1.0)),
+            conf_temp=float(dskt.get("conf_temp", 1.0)),
+            behav_temp=float(dskt.get("behav_temp", 1.0)),
+            rank_temp=float(dskt.get("rank_temp", 1.0)),
+            ind_gap_weighted=bool(dskt.get("ind_gap_weighted", False)),
+            device=str(sys_cfg.get("device", "cuda")),
         )
     if learner_type == "macal_ql":
         return MaCalQLLearner(
@@ -366,6 +379,50 @@ def build_learner(cfg: Dict[str, Any], dataset: EpisodeDataset) -> QMIXBase:
             coop_frozen_agents=coop.get("frozen_agents", ()),
             device=str(sys_cfg.get("device", "cuda")),
         )
+    if learner_type in _TRANSFER_LEARNER_TYPES:
+        scheme = cfg.get(learner_type) or {}
+        learner_cls = _TRANSFER_LEARNER_TYPES[learner_type]
+        kwargs: Dict[str, Any] = dict(
+            n_agents=s.n_agents,
+            n_actions=s.n_actions,
+            obs_dim=s.obs_dim,
+            state_dim=s.state_dim,
+            recurrent_layer_dim=int(sys_cfg.get("recurrent_layer_dim", 64)),
+            mixer_embed_dim=int(sys_cfg.get("mixer_embed_dim", 32)),
+            mixer_hyper_dim=int(sys_cfg.get("mixer_hyper_dim", 64)),
+            learning_rate=float(sys_cfg.get("learning_rate", 1e-3)),
+            gamma=float(sys_cfg.get("discount", 0.99)),
+            td_lambda=float(sys_cfg.get("td_lambda", 0.6)),
+            grad_norm_clip=float(sys_cfg.get("grad_norm_clip", 10.0)),
+            target_update_interval=int(sys_cfg.get("target_update_interval", 200)),
+            batch_size_run=int(cfg.get("batch_size_run", 1)),
+            add_agent_id_to_obs=bool(sys_cfg.get("add_agent_id_to_obs", True)),
+            lambda_ind=float(scheme.get("lambda_ind", 1.0)),
+            lambda_team=float(scheme.get("lambda_team", 1.0)),
+            conf_temp=float(scheme.get("conf_temp", 1.0)),
+            behav_temp=float(scheme.get("behav_temp", 1.0)),
+            rank_temp=float(scheme.get("rank_temp", 1.0)),
+            transfer_batch_size=int(scheme.get("transfer_batch_size", 16)),
+            device=str(sys_cfg.get("device", "cuda")),
+        )
+        # Scheme-specific knobs.  Each scheme owns its own block in the yaml.
+        if learner_type == "dskt":
+            kwargs["ind_gap_weighted"] = bool(scheme.get("ind_gap_weighted", False))
+        elif learner_type == "crp":
+            kwargs["role_temp"] = float(scheme.get("role_temp", 1.0))
+            kwargs["eps"] = float(scheme.get("eps", 1e-6))
+            kwargs["ind_gap_weighted"] = bool(scheme.get("ind_gap_weighted", False))
+        elif learner_type == "dpd":
+            kwargs["distill_temp"] = float(scheme.get("distill_temp", 1.0))
+            kwargs["team_temp"] = float(scheme.get("team_temp", 1.0))
+            kwargs["n_coord_cand"] = int(scheme.get("n_coord_cand", s.n_agents))
+            kwargs["eps"] = float(scheme.get("eps", 1e-6))
+        elif learner_type == "damt":
+            kwargs["margin_temp"] = float(scheme.get("margin_temp", 1.0))
+            kwargs["margin_cap"] = float(scheme.get("margin_cap", 4.0))
+            kwargs["n_coord_cand"] = int(scheme.get("n_coord_cand", s.n_agents))
+            kwargs["eps"] = float(scheme.get("eps", 1e-6))
+        return learner_cls(**kwargs)
     if learner_type != "ovmse_paper":
         raise ValueError(f"Unknown learner_type {learner_type!r}")
     return _build_qmix_cql(cfg, dataset)
@@ -373,6 +430,18 @@ def build_learner(cfg: Dict[str, Any], dataset: EpisodeDataset) -> QMIXBase:
 
 def load_vault_dataset(cfg: Dict[str, Any]) -> EpisodeDataset:
     task = cfg["task"]
+    source = str(task.get("source", "")).lower()
+    if source == "local":
+        # Locally generated offline data (controlled experiments, no vault).
+        from data.local_dataset import load_episode_dataset_from_npz
+
+        path = str(task["dataset_path"])
+        print(f"Loading local episode dataset: {path}")
+        return load_episode_dataset_from_npz(
+            path,
+            device=str(cfg["system"].get("data_device", cfg["system"].get("device", "cuda"))),
+            action_mode=str(task.get("action_mode", "discrete")),
+        )
     download_and_unzip_vault(task["source"], task["env"], task["scenario"])
     return load_episode_dataset_from_vault(
         task["source"],

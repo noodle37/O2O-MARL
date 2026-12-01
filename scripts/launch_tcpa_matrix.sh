@@ -6,7 +6,7 @@
 # Every arm uses the same config, the same CFCQL-D offline prior and the same
 # online protocol (3M env steps, 8 parallel envs, eval every 10k steps with 32
 # episodes); only tcpa.variant differs.  That makes the arms directly
-# comparable to the existing O2O baselines (ovmse / sapr / ackf / ...) whose
+# comparable to the existing O2O baselines (ovmse / sapr / ...) whose
 # logs live under checkpoints/.
 #
 # GPU 1: full (main)          -> no_igm (control without prior retention)

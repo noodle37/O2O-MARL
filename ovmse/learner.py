@@ -63,11 +63,14 @@ class PaperQMIXLearner(
         support_softmax_temp: float = 1.0,
         ovm_diag_train_stats: bool = True,
         ovm_diag_stride: int = 4,
+        preference_protection_weight: float = 0.0,
+        preference_protection_margin: float = 0.0,
         device: str = "cuda",
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.n_agents = n_agents
         self.n_actions = n_actions
+        self.learning_rate = float(learning_rate)
         self.gamma = gamma
         self.td_lambda = td_lambda
         self.grad_norm_clip = grad_norm_clip
@@ -93,6 +96,11 @@ class PaperQMIXLearner(
         self.support_softmax_temp = float(support_softmax_temp)
         self.ovm_diag_train_stats = bool(ovm_diag_train_stats)
         self.ovm_diag_stride = max(1, int(ovm_diag_stride))
+        # Experiment 3, preference protection: a pairwise hinge that keeps the
+        # teacher's action ordering on the replayed offline rows.  The weight is
+        # zero by default, so every existing run is unchanged.
+        self.preference_protection_weight = float(preference_protection_weight)
+        self.preference_protection_margin = float(preference_protection_margin)
 
         self.obs_dim = obs_dim
         self.hidden_dim = recurrent_layer_dim
@@ -146,7 +154,21 @@ class PaperQMIXLearner(
         episode_delta: int = 1,
         td_row_mask: Optional[torch.Tensor] = None,
         cql_weight_map: Optional[torch.Tensor] = None,
+        conservative_mask: Optional[torch.Tensor] = None,
+        offline_rows: Optional[int] = None,
     ) -> Dict[str, float]:
+        """One gradient step on a batch of episodes.
+
+        `conservative_mask` is the DARE per-sample constraint assignment: a
+        boolean vector over the batch rows marking the rows that keep the
+        conservative objective.  Rows outside the mask are relaxed -- they get
+        the plain TD target instead of the offline-value-memory blend and they
+        are excluded from the CQL regulariser.  `None` keeps the previous
+        behaviour, where the conservative objective applies to the whole batch.
+
+        `offline_rows` says how many leading rows of the batch are replayed
+        offline fragments; the preference-protection term only looks at those.
+        """
         cql_w = self.cql_weight if cql_weight is None else cql_weight
         ovm_on = self.use_ovm if use_ovm is None else use_ovm
         t_env = self.t_env if t_env is None else t_env
@@ -199,6 +221,19 @@ class PaperQMIXLearner(
         ovm_stats: Dict[str, float] = {}
         gate_stats: Dict[str, float] = {}
         offline_ready = self.offline_q_network is not None and self.offline_mixer is not None
+        # DARE: rows that keep the conservative objective.  The map is per row
+        # and broadcasts over time, so a relaxed row gets lambda = 0 (plain TD)
+        # while a conservative row keeps the OVM blend.
+        row_map = None
+        if conservative_mask is not None:
+            row_map = (
+                conservative_mask.to(mask.device, mask.dtype)
+                .view(-1, 1, 1)
+                .expand(-1, mask_exp.shape[1], -1)
+            )
+            gate_stats["dare/conservative_frac"] = float(
+                conservative_mask.to(torch.float32).mean().item()
+            )
         # OVM-on: off_tot is already computed for the loss, so the stats are free.
         # OVM-off: recompute on a stride so the extra frozen unroll stays cheap.
         stride_hit = (self.training_step_ctr % self.ovm_diag_stride) == 0
@@ -215,6 +250,8 @@ class PaperQMIXLearner(
                 gate_stats["support/gate_frac_above_half"] = float(
                     (gate[gate_mask] > 0.5).float().mean().item()
                 )
+            if row_map is not None:
+                lam_eff = lam_eff * row_map
             loss = self._ovm_td_loss(
                 batch, actions, states, chosen_tot, td_targets, td_mask, lam_eff, off_tot=off_tot
             )
@@ -263,13 +300,29 @@ class PaperQMIXLearner(
                 gate_stats["support/cql_weight_mean"] = float(
                     cql_weight_map[mask_exp > 0.5].mean().item()
                 )
+            # DARE: the conservative regulariser is dropped on the relaxed
+            # rows.  mass_normalize=False keeps the penalty scale fixed and
+            # only removes it from the rows that are relaxed.
+            if row_map is not None:
+                cql_weight_map = row_map if cql_weight_map is None else cql_weight_map * row_map
+            mass_normalize = row_map is None
             if self.raw_cql:
                 cql_loss = self._compute_macql_loss(
-                    mac_out, batch, chosen_tot, mask_exp, weight=cql_weight_map
+                    mac_out,
+                    batch,
+                    chosen_tot,
+                    mask_exp,
+                    weight=cql_weight_map,
+                    mass_normalize=mass_normalize,
                 )
             else:
                 cql_loss = self._compute_cfcql_loss(
-                    mac_out, batch, chosen_tot, mask_exp, weight=cql_weight_map
+                    mac_out,
+                    batch,
+                    chosen_tot,
+                    mask_exp,
+                    weight=cql_weight_map,
+                    mass_normalize=mass_normalize,
                 )
             loss = loss + cql_w * cql_loss
             cql_loss_val = float(cql_loss.detach().item())
@@ -291,6 +344,51 @@ class PaperQMIXLearner(
                 "muapr/kl_train": float(prior_kl_value.detach().item()),
                 "muapr/lambda": prior_w,
             }
+
+        # Experiment 3, preference protection: keep the teacher's action
+        # ordering on the replayed offline rows.  The term is a pairwise hinge
+        # between the teacher's preferred action and the action that was
+        # actually executed; it is zero when the teacher already agrees, and it
+        # is off entirely unless a positive weight is configured.
+        prot_stats: Dict[str, float] = {}
+        prot_w = float(self.preference_protection_weight)
+        if prot_w > 0.0:
+            if not offline_ready:
+                raise RuntimeError(
+                    "preference protection needs a frozen offline network"
+                )
+            if offline_rows is None or int(offline_rows) <= 0:
+                # No replayed offline fragment in this batch: nothing to protect.
+                prot_stats = {"protection/active_frac": 0.0, "protection/weight": prot_w}
+            else:
+                n_off = int(offline_rows)
+                if off_out is None:
+                    off_out = self._offline_unroll(batch)
+                # The TD part of the batch is one step shorter than the tensors
+                # (the last slot is the bootstrap slot), so the protection term
+                # uses the same slice as the TD loss.
+                teacher_pref = (
+                    off_out[:n_off, :-1].masked_fill(~avail[:n_off, :-1], -1e9).argmax(dim=3)
+                )
+                live_pref_q = torch.gather(
+                    mac_out[:n_off, :-1], 3, teacher_pref.unsqueeze(-1)
+                ).squeeze(-1)
+                live_exec_q = torch.gather(
+                    mac_out[:n_off, :-1], 3, actions[:n_off, :-1, :, 0].long().unsqueeze(-1)
+                ).squeeze(-1)
+                differs = teacher_pref != actions[:n_off, :-1, :, 0].long()
+                hinge = torch.relu(
+                    live_exec_q - live_pref_q - float(self.preference_protection_margin)
+                )
+                prot_mask = mask_exp[:n_off] * differs.float()
+                prot_denom = prot_mask.sum().clamp(min=1.0)
+                prot_loss = (hinge * prot_mask).sum() / prot_denom
+                loss = loss + prot_w * prot_loss
+                prot_stats = {
+                    "protection/hinge": float(prot_loss.detach().item()),
+                    "protection/weight": prot_w,
+                    "protection/active_frac": float((prot_mask > 0.5).float().mean().item()),
+                }
 
         self.training_step_ctr += 1
         self.optimizer.zero_grad()
@@ -317,10 +415,12 @@ class PaperQMIXLearner(
             "cql_loss": cql_loss_val,
             "grad_norm": float(grad_norm.detach().item()),
             "mean_chosen_q_values": mean_q,
+            "train/updates": float(self.training_step_ctr + 1),
             "lambda_memory": lam,
             **ovm_stats,
             **gate_stats,
             **prior_stats,
+            **prot_stats,
             **getattr(self, "_bootstrap_stats", {}),
         }
 

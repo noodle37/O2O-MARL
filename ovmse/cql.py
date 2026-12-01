@@ -20,6 +20,7 @@ class CQLLossMixin:
         chosen_qtotals: torch.Tensor,
         mask: torch.Tensor,
         weight: Optional[torch.Tensor] = None,
+        mass_normalize: bool = True,
     ) -> torch.Tensor:
         sample_n = self.num_ood_actions
         actions = batch["actions"]
@@ -47,7 +48,15 @@ class CQLLossMixin:
         dataset_expec = chosen_qtotals[:, :-1]
         w = mask if weight is None else mask * weight
         cql_term = (negative - dataset_expec) * w
-        return cql_term.sum() / w.sum().clamp(min=1e-6)
+        # With a per-sample weight the normaliser decides what the weight
+        # means.  Normalising by the weighted mass keeps the conditional mean
+        # E[R | weighted rows]; normalising by the full mask instead gives
+        # E[R * weight], i.e. the penalty is *removed* from the rows whose
+        # weight is zero rather than being amplified on the rows that keep it.
+        # DARE needs the latter: it relaxes the constraint on the online-like
+        # samples, it does not strengthen it on the offline-like ones.
+        denom = w.sum() if mass_normalize else mask.sum()
+        return cql_term.sum() / denom.clamp(min=1e-6)
 
     def _compute_cfcql_loss(
         self,
@@ -56,6 +65,7 @@ class CQLLossMixin:
         chosen_qtotals: torch.Tensor,
         mask: torch.Tensor,
         weight: Optional[torch.Tensor] = None,
+        mass_normalize: bool = True,
     ) -> torch.Tensor:
         actions = batch["actions"]
         avail = batch["avail_actions"]
@@ -104,6 +114,11 @@ class CQLLossMixin:
         # equal to the unweighted loss, so an arm that moves the weight around is
         # not also changing how much penalty is applied. The clamp must stay far
         # below 1 or it would rescale a legitimately fractional mass.
+        # DARE passes mass_normalize=False: there the weight is a hard
+        # on/off switch for the conservative objective, and the penalty must be
+        # removed from the relaxed rows instead of being amplified on the rows
+        # that keep it.
         w = mask if weight is None else mask * weight
         cql_term = (negative_sampling - chosen_qtotals[:, :-1]) * w
-        return cql_term.sum() / w.sum().clamp(min=1e-6)
+        denom = w.sum() if mass_normalize else mask.sum()
+        return cql_term.sum() / denom.clamp(min=1e-6)

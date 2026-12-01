@@ -14,3 +14,4 @@ experiments/
 *.ckpt
 *.pkl
 *.npz
+data/grid_sync/

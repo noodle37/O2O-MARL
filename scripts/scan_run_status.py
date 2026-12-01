@@ -123,8 +123,6 @@ def summarise(line_name: str, base: str, budget: Optional[float], live_cmds: Lis
 def main() -> None:
     live_cmds = live_runs()
     lines: List[Tuple[str, str, Optional[float]]] = [
-        ("主算法 ACKF (5m_vs_6m)", "ackf_5m_vs_6m", None),
-        ("消融 ACKF (5m_vs_6m)", "ackf_ablation_5m_vs_6m", None),
         ("主算法 SO2", "so2_5m_vs_6m", None),
         ("主算法 SO2 (2s3z)", "so2_2s3z", None),
         ("TCPA 主矩阵 (5m_vs_6m, 6变体×3seed)", "tcpa_5m_vs_6m", 3_000_000),

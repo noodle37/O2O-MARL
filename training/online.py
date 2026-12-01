@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import shutil
@@ -14,9 +15,10 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import torch
 
-from ackf.learner import ACKFLearner
 from dare.learner import DareLearner
+from dare.controller import build_dare_controller
 from data.vault_dataset import print_dataset_stats
+from qmix.dual_level import DualLevelTransferLearner
 from fsr.learner import FSRLearner
 from macal.learner import MaCalQLLearner
 from macflow.learner import MACFlowLearner
@@ -52,6 +54,14 @@ def offline_checkpoint_names(learner_type: str, seed: Any) -> List[str]:
         stem = "mapex"
     elif lt == "enoto":
         stem = "enoto"
+    elif lt == "dskt":
+        stem = "dskt"
+    elif lt == "dpd":
+        stem = "dpd"
+    elif lt == "crp":
+        stem = "crp"
+    elif lt == "damt":
+        stem = "damt"
     else:
         stem = "ovmse_paper"
     return [f"{stem}_seed{seed}_best.pt", f"{stem}_seed{seed}.pt"]
@@ -346,14 +356,6 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
             force=True,
         )
     else:
-        if isinstance(learner, ACKFLearner):
-            if mode == "scratch":
-                raise RuntimeError("ACKF must start from a pretrained offline QMIX checkpoint")
-            if not bool(transfer_block.get("load_offline_nets", True)):
-                raise RuntimeError(
-                    "ACKF requires the frozen offline encoder; "
-                    "enable transfer.load_offline_nets"
-                )
         ckpt = _resolve_offline_checkpoint(cfg, offline_ckpt)
         payload = torch.load(ckpt, map_location=learner.device, weights_only=False)
 
@@ -432,6 +434,14 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
         )
 
     rollout_policy = learner
+    # DARE: sample-level constraint relaxation (arXiv:2511.03828).  The
+    # controller owns the behavioural reference model and the buffer-level
+    # statistics; the exchange itself happens on the mini-batch below.
+    dare = build_dare_controller(
+        cfg, learner, offline_data, seed=int(cfg["seed"])
+    )
+    if dare is not None and not isinstance(learner, PaperQMIXLearner):
+        raise RuntimeError("dare requires the PaperQMIXLearner train_on_batch")
     # ROAD outer controller: picks the offline episode fraction for each period.
     # The inner learner, batch construction and mixer are unchanged.
     road = build_road_controller(cfg, learner)
@@ -485,19 +495,14 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
             support_floor=muapr.settings.support_floor,
         )
         muapr_engine = MetaGradientEngine(learner, muapr.settings, offline_data)
-    if isinstance(learner, ACKFLearner) and (
-        road is not None or sapr is not None or muapr is not None
-    ):
-        raise RuntimeError("ACKF cannot be combined with road, sapr, or muapr")
     if isinstance(learner, SO2Learner) and (
         road is not None or sapr is not None or muapr is not None
     ):
         raise RuntimeError("SO2 cannot be combined with road, sapr, or muapr")
-    if isinstance(learner, ACKFLearner) and learner.offline_q_network is None:
-        raise RuntimeError(
-            "ACKF requires a frozen offline knowledge encoder; "
-            "enable transfer.load_offline_nets"
-        )
+    if dare is not None and (
+        road is not None or sapr is not None or muapr is not None
+    ):
+        raise RuntimeError("dare cannot be combined with road, sapr, or muapr")
     # Teammate-support gate: theta comes from the quantile of the old team's own
     # deviation distribution on the offline dataset, so "supported" is defined by
     # the offline data rather than by a tuned constant.
@@ -603,6 +608,13 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
     online_cql = float(cfg["system"].get("online_cql_weight", 0.0))
     total_batch = int(cfg.get("batch_size", 128))
     buffer_size = int(cfg.get("buffer_size", 5000))
+    # The transfer learners: the TD objective learns from online experience
+    # only.  The offline buffer is a separate source of comparisons for the
+    # preference transfer losses, never a source of Bellman supervision, so
+    # offline episodes are kept out of the training batch entirely.
+    transfer_bs = int(getattr(learner, "transfer_batch_size", 16))
+    if isinstance(learner, DualLevelTransferLearner):
+        mixing_ratio = 0.0
 
     if resume_fork:
         # t_env / online_buffer / rng already restored from the snapshot above.
@@ -614,6 +626,46 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
         learner.t_env = 0
         last_test_t = -test_interval
     learner.batch_size_run = batch_size_run
+
+    # Experiment 3: replay selection. When a mode other than "uniform" is
+    # configured, the offline fragments that enter a batch are chosen by the
+    # selector instead of uniformly. The number of fragments per update, the
+    # mixing ratio, the update rule and the evaluation grid stay untouched.
+    replay_selector = None
+    replay_cfg = cfg.get("replay_selection") or {}
+    replay_mode = str(replay_cfg.get("mode", "uniform")).strip().lower()
+    if replay_mode and replay_mode != "uniform":
+        from data.replay_selection import PatternArtifact, ReplaySelector
+
+        weights = None
+        artifact = None
+        pattern_ids = None
+        if replay_mode in ("per_action", "history_window"):
+            weights_path = str(resolve_path(replay_cfg["weights_path"]))
+            weights = np.load(weights_path)["weights"]
+        elif replay_mode == "pattern":
+            artifact = PatternArtifact.load(str(resolve_path(replay_cfg["pattern_path"])))
+            pattern_ids = np.load(str(resolve_path(replay_cfg["pattern_ids_path"])))["pattern_ids"]
+        replay_selector = ReplaySelector(
+            mode=replay_mode,
+            n_episodes=int(offline_data.n_episodes),
+            seed=int(cfg["seed"]) + 777,
+            weights=weights,
+            artifact=artifact,
+            pattern_ids=pattern_ids,
+            n_agents=int(offline_data.stats.n_agents),
+            n_actions=int(offline_data.stats.n_actions),
+        )
+        print(
+            f"[replay_selection] mode={replay_mode} episodes={offline_data.n_episodes} "
+            f"seed={int(cfg['seed']) + 777}",
+            flush=True,
+        )
+    replay_weight_mean = 1.0
+    replay_weight_max = 1.0
+    replay_observe_every = int(replay_cfg.get("observe_every", 50) or 50)
+    replay_observe_episodes = int(replay_cfg.get("observe_episodes", 200) or 200)
+    replay_updates = 0
 
     def eps_at(t: int) -> float:
         return learner.linear_epsilon(t, eps_start, eps_min, eps_decay)
@@ -667,6 +719,8 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
                     "ovm_diag/use_ovm": float(use_ovm),
                 }
                 | gate_info
+                | (dare.flush_stats() if dare is not None else {})
+                | (dare.last_stats if dare is not None else {})
                 | (
                     {
                         "sapr/lambda": float(sapr.lambda_value),
@@ -754,6 +808,13 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
             else:
                 offline_bs = 0
                 online_bs = total_batch
+            if replay_selector is not None and replay_selector.mode == "pattern":
+                # The pattern arm scores a fragment by how often the current
+                # policy produces that coordination pattern, so the histogram is
+                # refreshed from the most recent online episodes.
+                replay_updates += 1
+                if replay_updates % replay_observe_every == 1 and len(online_buffer) > 0:
+                    replay_selector.observe(list(online_buffer)[-replay_observe_episodes:])
             picked = rng.choice(len(online_buffer), size=online_bs, replace=False)
             online_batch = stack_episodes(
                 [online_buffer[int(i)] for i in picked],
@@ -762,10 +823,48 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
             )
             offline_batch = None
             if offline_bs > 0:
-                offline_batch = offline_data.sample(offline_bs, rng, device=learner.device)
+                if replay_selector is not None:
+                    # Experiment 3: which offline fragments enter the batch is
+                    # decided by the selector; the number of fragments, the
+                    # update rule and the mixing ratio are unchanged.
+                    sel_idx = replay_selector.sample_indices(offline_bs)
+                    offline_batch = offline_data.sample_indices(
+                        sel_idx, device=learner.device
+                    )
+                    weights_now = replay_selector.current_weights()
+                    replay_weight_mean = float(
+                        weights_now[sel_idx].mean()
+                    ) if weights_now is not None else 1.0
+                    replay_weight_max = float(
+                        weights_now[sel_idx].max()
+                    ) if weights_now is not None else 1.0
+                else:
+                    offline_batch = offline_data.sample(offline_bs, rng, device=learner.device)
                 train_batch = merge_offline_online(offline_batch, online_batch, step_mix)
             else:
                 train_batch = online_batch
+            # A dedicated offline batch for the preference transfer losses.  It
+            # is deliberately a different sample from the TD batch: the teacher
+            # compares on offline trajectories while the TD loss learns from
+            # the live ones.
+            transfer_offline_batch = None
+            if isinstance(learner, DualLevelTransferLearner) and transfer_bs > 0:
+                transfer_offline_batch = offline_data.sample(
+                    transfer_bs, rng, device=learner.device
+                )
+            # DARE: assign the conservative role per sample instead of per
+            # data source.  The controller may swap rows between the two
+            # pools, so the mask is only known after the exchange.
+            conservative_mask = None
+            dare_info: Dict[str, float] = {}
+            if dare is not None:
+                train_batch, conservative_mask, dare_info = dare.apply(
+                    train_batch,
+                    offline_bs,
+                    online_bs,
+                    list(online_buffer),
+                    t_env=t_env,
+                )
             td_row_mask = None
             kl_offline_frac = 0.0
             if muapr is not None:
@@ -793,6 +892,16 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
                     offline_bs=offline_bs,
                 )
                 logs.update(learner.maybe_update_dare_statistics(offline_data, online_buffer, rng))
+            elif isinstance(learner, DualLevelTransferLearner):
+                logs = learner.train_on_batch(
+                    train_batch,
+                    offline_batch=transfer_offline_batch,
+                    t_env=t_env,
+                    episode_delta=episode_delta_i,
+                )
+                if count_updates:
+                    t_env += 1
+                    learner.t_env = t_env
             elif isinstance(learner, MaCalQLLearner):
                 logs = learner.train_on_batch(
                     train_batch,
@@ -817,6 +926,12 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
                 )
                 logs.update(support_info)
             else:
+                # `offline_rows` tells the learner which leading rows are the
+                # replayed offline fragments; only learners that implement it
+                # receive it.
+                extra_kwargs: Dict[str, Any] = {}
+                if "offline_rows" in inspect.signature(learner.train_on_batch).parameters:
+                    extra_kwargs["offline_rows"] = offline_bs
                 logs = learner.train_on_batch(
                     train_batch,
                     cql_weight=online_cql,
@@ -824,34 +939,58 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
                     t_env=t_env,
                     episode_delta=episode_delta_i,
                     td_row_mask=td_row_mask,
+                    conservative_mask=conservative_mask,
+                    **extra_kwargs,
                 )
+                if count_updates:
+                    # Count gradient updates instead of env steps.  Episode length
+                    # grows with the agent count M (the team is only complete when
+                    # the last agent arrives), so an env-step budget would silently
+                    # hand the larger-M arms fewer updates for the same interaction
+                    # budget.  Counting updates keeps the online protocol identical
+                    # across M; the env steps consumed are reported separately.
+                    t_env += 1
+                    learner.t_env = t_env
             train_logs = {
                 **logs,
                 "t_env": t_env,
                 "online_buffer": len(online_buffer),
                 "transfer/mode": mode,
+                **dare_info,
             }
             if muapr is not None:
                 train_logs["muapr/kl_offline_frac"] = kl_offline_frac
+            if replay_selector is not None:
+                train_logs["replay_selection/mean_weight"] = float(replay_weight_mean)
+                train_logs["replay_selection/max_weight"] = float(replay_weight_max)
             if road is not None:
                 train_logs["road/ratio"] = float(step_mix)
                 train_logs["road/eff_offline_frac"] = eff_offline_frac
             logger.write(train_logs)
             tracked_prefixes = (
                 "train_ovm/",
+                "train/",
+                "replay_selection/",
                 "support/",
                 "sapr/",
+                "protection/",
+                "uot/",
                 "muapr/",
-                "ackf/",
                 "so2/",
                 "tcpa/",
                 "dare/",
                 "mapex/",
                 "enoto/",
+                "dskt/",
+                "dpd/",
+                "crp/",
+                "damt/",
             )
-            if any(k.startswith(tracked_prefixes) for k in logs):
+            # Aggregate from the merged row: the DARE controller contributes
+            # its exchange diagnostics there, not in the learner's own output.
+            if any(k.startswith(tracked_prefixes) for k in train_logs):
                 train_stats.append(
-                    {k: v for k, v in logs.items() if k.startswith(tracked_prefixes)}
+                    {k: v for k, v in train_logs.items() if k.startswith(tracked_prefixes)}
                 )
         if road is not None:
             road_row = road.after_train_step(offline_data, online_buffer, t_env)

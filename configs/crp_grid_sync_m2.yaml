@@ -1,0 +1,76 @@
+# CRP-QMIX on Cooperative Beacon (grid_sync, M = 2).
+#
+# The fast arm: no StarCraft II, no vault download, and budgets small enough
+# to run end to end in a couple of minutes.  Useful to check that a scheme
+# wires up (teacher loading, transfer losses, weights) before launching a real
+# SMAC run, and to compare the four schemes under an identical protocol.
+#
+# Budgets are counted in gradient updates, like the other grid_sync configs:
+# episode length grows with M, so counting env steps would hand the larger-M
+# arms a different budget.
+#
+# The sibling configs dskt_/dpd_/damt_grid_sync_m2.yaml differ only in the
+# `learner_type` and in the scheme block at the bottom.
+system_name: "crp grid_sync_m2"
+learner_type: crp
+seed: 1
+phase: offline
+count_updates: true
+t_max: 1500
+buffer_size: 200
+batch_size: 64
+batch_size_run: 8
+test_interval: 150
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/crp_grid_sync/m2/offline
+checkpoint_path: checkpoints/crp_grid_sync/m2/offline/crp_seed1_best.pt
+log_path: checkpoints/crp_grid_sync/m2/offline/offline.jsonl
+
+task:
+  source: local
+  env: grid_sync
+  scenario: m2
+  dataset: scripted
+  dataset_path: data/grid_sync/m2/offline.npz
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  mixing_ratio: 0.0
+  online_cql_weight: 0.0
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 40
+  device: cuda
+
+crp:
+  lambda_ind: 1.0
+  lambda_team: 1.0
+  conf_temp: 1.0
+  behav_temp: 1.0
+  rank_temp: 1.0
+  transfer_batch_size: 16
+  # Temperature of the role-similarity term exp(-D_role / T_r): larger -> the
+  # online profile has to drift further before the old role structure is
+  # released.
+  role_temp: 1.0
+  eps: 1.0e-6
+  ind_gap_weighted: false
+
+online:
+  t_max: 300
+  test_interval: 50
+
+transfer:
+  mode: crp
+  load_offline_nets: true

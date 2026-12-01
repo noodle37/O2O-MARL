@@ -47,7 +47,7 @@ MuJoCo 默认 \(\sigma=0.3\)、\(c=0.6\)、\(N_{upc}=10\)。Q ensemble 的个数
 | target 网络 | 仍按 episode 间隔硬更新（2s3z 为 50，5m_vs_6m 为 200） |
 | 其它算法 | `learner_type` 不是 `so2` 时不构造 `SO2Learner`，`n_upc` 默认为 1 |
 
-`ovmse/learner.py` 里唯一的共享改动是把 bootstrap 动作从写死的 `argmax` 换成 `_select_bootstrap_actions`。基类实现仍是 `argmax`，返回的日志里不带 `so2/*`。ACKF、UOT、FSR、MaCal-QL、MAC-Flow、MaROAD 都不走这个覆盖。
+`ovmse/learner.py` 里唯一的共享改动是把 bootstrap 动作从写死的 `argmax` 换成 `_select_bootstrap_actions`。基类实现仍是 `argmax`，返回的日志里不带 `so2/*`。UOT、FSR、MaCal-QL、MAC-Flow、MaROAD 都不走这个覆盖。
 
 ## 3. 迁移设计
 

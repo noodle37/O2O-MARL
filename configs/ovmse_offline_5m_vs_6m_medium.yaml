@@ -1,0 +1,72 @@
+# OVMSE paper protocol offline pretraining on 5m_vs_6m, CFCQL Medium.
+#
+# This is the offline stage that MaROAD starts from: the protocol is the one
+# from the OVMSE paper (arXiv:2410.19450) appendix as reproduced by
+# configs/5m_vs_6m.yaml and documented in
+# documentation/ovmse_5m_vs_6m_alignment.md:
+#   - Adam, lr 1e-3, batch 128 (the alignment run removed the 5e-4 / batch 32
+#     command-line overrides the launcher used to apply)
+#   - CFCQL moderate-lambda with softmax_temp 0.5, cql_weight 50,
+#     num_ood_actions 100, behaviour budget 500k filled steps
+#   - 10M offline steps, lambda_memory 1.0 -> 0.1 annealed over 200k steps,
+#     mixing_ratio 0.1, gamma 0.99, TD(lambda) 0.6, target update every 200,
+#     grad-norm clip 10
+#
+# Writes ovmse_paper_seed1_best.pt, which configs/road_5m_vs_6m_medium.yaml
+# loads for the MaROAD online phase.
+system_name: "OVMSE offline 5m_vs_6m Medium"
+seed: 1
+wandb_project: og-marl
+phase: offline
+t_max: 10000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/run3m_20261106/ovmse/medium/offline
+behaviour_cache_dir: checkpoints/run3m_20261106/ovmse/medium/offline/behaviour
+checkpoint_path: checkpoints/run3m_20261106/ovmse/medium/offline/ovmse_paper_seed1_best.pt
+log_path: checkpoints/run3m_20261106/ovmse/medium/offline/offline.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  softmax_temp: 0.5
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  online_cql_weight: 0.0
+  mixing_ratio: 0.1
+  lambda_memory_end: 0.1
+  lambda_anneal_steps: 200000
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 3000000
+  use_ovm: true
+
+transfer:
+  mode: ovmse
