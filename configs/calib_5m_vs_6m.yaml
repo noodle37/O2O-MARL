@@ -1,0 +1,112 @@
+# Calibrated Team Reuse (CTR), 5m_vs_6m.
+#
+# 问题：冻结的离线偏好 p_i 在当前队友下还值不值？旧协作失效时，OVM 的
+#       离线 Q 记忆下界可能继续托住那个失效的估值。
+#
+# 模块一（校准）：固定同一组候选动作 p_i / mu_i 和后续策略 kappa，只改变
+#       队友的出手分布，用实际团队回报区分「估值偏差」与「协作价值变化」。
+#       每轮做单步随机干预：干预前历史由 kappa 产生（两套策略轨迹消费同一
+#       份已执行动作，所以历史分布与队友条件无关），在决策时刻随机分配
+#       队友条件 nu_{-i} 与分支 Z ∈ {p_i, mu_i}，执行一次联合动作后全队
+#       立刻回到 kappa。
+#
+# 模块二（选权重）：共享权重定义为每个 agent 复用离线偏好的概率
+#       m_i^lambda = (1 - lambda) mu_i + lambda p_i，共享的是概率，随机选择
+#       由各 agent 独立完成。用同一批数据比较团队分数 F_x(lambda)。
+system_name: "calib 5m_vs_6m"
+learner_type: ovmse_paper
+seed: 1
+wandb_project: og-marl
+phase: calib
+t_max: 1000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: false
+checkpoint_dir: checkpoints/calib_5m_vs_6m/seed1
+log_path: checkpoints/calib_5m_vs_6m/seed1/calib.jsonl
+report_path: documentation/experiment_reports/calib_5m_vs_6m.md
+# 专用评估环境：各权重跑的是同一批对局，权重之间可直接配对比较。
+eval_env_seed: 424242
+
+# p（冻结的离线先验）与 mu（当前在线策略，kappa）。
+offline_checkpoint: checkpoints/ovmse_batch_20261014/5m_vs_6m_offline/ovmse_paper_seed1_best.pt
+online_checkpoint: checkpoints/mapex_5m_vs_6m/seed1/online/mapex_online_full_td_seed1.pt
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: false
+  cql_weight: 0.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.0
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 1000000
+  test_interval: 10000
+  use_ovm: false
+
+transfer:
+  mode: full_td
+  load_offline_nets: true
+
+calib:
+  # 阶段一：可表达动作交互的集中 critic（显式接收联合动作，不受 QMIX
+  # 单调混合限制，因此同一个 agent 的动作排序可以随队友动作翻转）。
+  n_critic_episodes: 600
+  critic_epochs: 6
+  critic_batch_size: 32
+  critic_hidden_dim: 256
+  critic_layers: 2
+  critic_lr: 0.001
+  critic_target_interval: 100
+  # 是否把在线策略的 RNN 隐状态作为历史上下文 h（x = (t, s, h)）。
+  use_context: true
+
+  # 阶段二：单步随机干预。
+  n_interventions: 3000
+  # SMAC 5m_vs_6m 的回合上限；决策时刻用 hazard p_t = 1/(L_max - t + 1)
+  # 抽取，条件于触发后在回合的决策点上均匀分布。
+  max_episode_steps: 70
+  parallel_envs: 12
+  branches: [p, mu]
+
+  # 模块二：候选共享权重。0 与 1 由纯条件（当前队 / 离线队）提供，其余
+  # 由混合条件 m^lambda_{-i} 提供。
+  lambdas: [0.0, 0.25, 0.5, 0.75, 1.0]
+
+  # 阶段五：各权重在同一批对局上的直接比较。
+  eval_episodes: 64
+
+  # 阶段六（可选）：用选出的权重继续在线训练。
+  continue_training:
+    enabled: true
+    steps: 300000
+    parallel_envs: 12
+    eval_every: 50000
+    eval_episodes: 32
