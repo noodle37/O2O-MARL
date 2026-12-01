@@ -1,0 +1,74 @@
+system_name: "SAGE-CFCQL 2s3z seed1"
+seed: 1
+wandb_project: og-marl
+phase: offline
+learner_type: sage
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 2
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/sage_cfcql_2s3z/seed1
+behaviour_cache_dir: checkpoints/sage_cfcql_2s3z/seed1/behaviour
+checkpoint_path: checkpoints/sage_cfcql_2s3z/seed1/sage_seed1_best.pt
+log_path: checkpoints/sage_cfcql_2s3z/seed1/offline.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 2s3z
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 50
+  grad_norm_clip: 1.0
+  add_agent_id_to_obs: true
+  raw_cql: true
+  moderate_lambda: false
+  cql_weight: 0.05
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+
+sage:
+  n_skills: 16
+  embedding_dim: 32
+  discovery_hidden_dim: 64
+  segment_length: 10
+  discovery_updates: 5000
+  discovery_batch_size: 64
+  discovery_learning_rate: 0.0005
+  commitment_weight: 0.25
+  distillation_weight: 1.0
+  probe_size: 32
+  validity_interval: 100
+  validity_ema: 0.1
+  validity_epsilon: 0.000001
+  rho_min: 0.01
+  alpha: 1.0
+  protection_weight: 0.1
+  offline_fraction_start: 0.1
+  offline_fraction_end: 0.1
+  offline_fraction_anneal_steps: 0
+
+online:
+  t_max: 1000000
+  test_interval: 10000
+  checkpoint_dir: checkpoints/sage_cfcql_2s3z/seed1
+  log_path: checkpoints/sage_cfcql_2s3z/seed1/online.jsonl
+
+transfer:
+  mode: continue

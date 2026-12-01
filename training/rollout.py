@@ -71,6 +71,8 @@ def collect_parallel(envs, learner: QMIXBase, eps: float) -> List[Dict[str, Any]
                 legals = legals_from_info(info, agents)
                 if legals is not None:
                     step["legals"] = np.stack([legals[a] for a in agents])
+                if "skill" in states[i]:
+                    step["skill"] = int(states[i]["skill"])
                 episodes[i]["steps"].append(step)
                 obs_info[i] = (next_obs, next_info)
                 if all(terminal.values()) or all(trunc.values()):
@@ -136,6 +138,8 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
     filled = torch.zeros(n, max_seq, 1, device=device)
     has_explored = "explored" in episodes[0]["steps"][0]
     explored = torch.zeros(n, max_seq, 1, device=device) if has_explored else None
+    has_skill = "skill" in episodes[0]["steps"][0]
+    skills = torch.zeros(n, max_seq, dtype=torch.long, device=device) if has_skill else None
     has_bootstrap = "enoto_bootstrap" in episodes[0]["steps"][0]
     ensemble_size = episodes[0]["steps"][0]["enoto_bootstrap"].size if has_bootstrap else 0
     bootstrap = (
@@ -159,6 +163,8 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
                 explored[i, t, 0] = float(np.any(st["explored"]))
             if bootstrap is not None:
                 bootstrap[i, t] = torch.from_numpy(st["enoto_bootstrap"]).float()
+            if skills is not None:
+                skills[i, t] = int(st["skill"])
         if length < max_seq:
             # Bootstrap slot: copy last obs/state, mark terminated, zero filled on pad step.
             obs[i, length] = obs[i, length - 1]
@@ -167,6 +173,8 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
                 avail[i, length] = avail[i, length - 1]
             term[i, length, 0] = 1.0
             filled[i, length, 0] = 0.0
+            if skills is not None:
+                skills[i, length] = skills[i, length - 1]
     batch = {
         "obs": obs,
         "actions": actions,
@@ -185,6 +193,8 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
         batch["explored"] = explored
     if bootstrap is not None:
         batch["enoto_bootstrap"] = bootstrap
+    if skills is not None:
+        batch["skills"] = skills
     return batch
 
 
