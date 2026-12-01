@@ -133,7 +133,6 @@ def main() -> None:
         ("ROAD", "road_5m_vs_6m", None),
         ("MU-APR", "muapr_5m_vs_6m", None),
         ("SAPR", "sapr_5m_vs_6m", None),
-        ("PEXM", "pexm_5m_vs_6m", None),
     ]
     for name, sub, budget in lines:
         summarise(name, os.path.join(ROOT, sub), budget, live_cmds)
