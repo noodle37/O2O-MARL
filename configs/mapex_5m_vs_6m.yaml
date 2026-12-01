@@ -1,0 +1,64 @@
+system_name: "MaPEX 5m_vs_6m seed1"
+learner_type: mapex
+seed: 1
+wandb_project: og-marl
+phase: online
+t_max: 10000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: false
+checkpoint_dir: checkpoints/mapex_5m_vs_6m/seed1/offline
+checkpoint_path: checkpoints/ovmse_paper_5m_vs_6m/ovmse_paper_seed1_best.pt
+behaviour_cache_dir: checkpoints/mapex_5m_vs_6m/seed1/offline/behaviour
+log_path: checkpoints/mapex_5m_vs_6m/seed1/offline/offline.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: false
+  cql_weight: 0.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.5
+  use_ovm: false
+  eps_start: 0.0
+  eps_min: 0.0
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 3000000
+  test_interval: 10000
+  checkpoint_dir: checkpoints/mapex_5m_vs_6m/seed1/online
+  log_path: checkpoints/mapex_5m_vs_6m/seed1/online/online.jsonl
+  use_ovm: false
+
+transfer:
+  mode: full_td
+  load_offline_nets: true
+
+pex:
+  actor_learning_rate: 0.0003
+  entropy_alpha: 0.01
+  temperature: 0.1
+  actor_init: scratch

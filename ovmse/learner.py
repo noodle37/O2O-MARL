@@ -145,6 +145,7 @@ class PaperQMIXLearner(
         t_env: Optional[int] = None,
         episode_delta: int = 1,
         td_row_mask: Optional[torch.Tensor] = None,
+        cql_weight_map: Optional[torch.Tensor] = None,
     ) -> Dict[str, float]:
         cql_w = self.cql_weight if cql_weight is None else cql_weight
         ovm_on = self.use_ovm if use_ovm is None else use_ovm
@@ -246,7 +247,8 @@ class PaperQMIXLearner(
             # support still covers the executed joint action and release it
             # where it does not. The weighted loss is renormalised, so this arm
             # differs from a tuned global cql_weight only in WHERE it applies.
-            cql_weight_map = None
+            if cql_weight_map is not None and self.support_cql_mode != "off":
+                raise RuntimeError("an explicit CQL weight map cannot be combined with support_cql_mode")
             if self.support_cql_mode != "off" and offline_ready:
                 cql_weight_map = self.support_gate(
                     batch, off_out=off_out, mode=self.support_cql_mode

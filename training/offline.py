@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, Optional
 
 import numpy as np
 
+from dare.learner import DareLearner
 from data.vault_dataset import print_dataset_stats
 from fsr.learner import FSRLearner
 from macal.learner import MaCalQLLearner
@@ -19,6 +21,10 @@ from utils.paths import resolve_path
 
 
 def run_offline(cfg: Dict[str, Any]) -> str:
+    if str(cfg.get("learner_type", "")).lower() == "sage":
+        from sage.runner import run_sage_offline
+
+        return run_sage_offline(cfg)
     dataset = load_vault_dataset(cfg)
     print_dataset_stats(dataset, label="offline")
     learner = build_learner(cfg, dataset)
@@ -33,6 +39,14 @@ def run_offline(cfg: Dict[str, Any]) -> str:
         cache = resolve_path(cfg.get("behaviour_cache_dir"))
         learner.train_behaviour(
             dataset, cache_path=cache, batch_size=int(cfg.get("batch_size", 128))
+        )
+    if isinstance(learner, DareLearner):
+        dare = cfg.get("dare") or {}
+        default_reference = os.path.join(resolve_path(cfg.get("checkpoint_dir")), "dare_reference.pt")
+        learner.train_dare_reference(
+            dataset,
+            cache_path=str(resolve_path(dare.get("reference_path") or default_reference)),
+            batch_size=int(cfg.get("batch_size", 128)),
         )
 
     env = make_env(cfg, seed=int(cfg["seed"]))

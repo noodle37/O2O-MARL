@@ -9,13 +9,16 @@ from typing import Any, Dict
 import torch
 
 from ackf.learner import ACKFLearner
+from dare.learner import DareLearner
 from data.vault_dataset import EpisodeDataset, load_episode_dataset_from_vault
 from data.vault_download import download_and_unzip_vault
+from enoto.learner import ENOTOLearner
 from envs import get_environment
 from fsr.learner import FSRLearner
 from macal.learner import MaCalQLLearner
 from macflow.learner import MACFlowLearner
 from ovmse.learner import PaperQMIXLearner
+from pex.learner import MaPEXLearner
 from qmix.core import QMIXBase
 from so2.learner import SO2Learner
 from tcpa.learner import TCPALearner
@@ -160,6 +163,54 @@ def build_learner(cfg: Dict[str, Any], dataset: EpisodeDataset) -> QMIXBase:
             actor_layer_norm=bool(sys_cfg.get("actor_layer_norm", False)),
             t_embed_frequencies=int(sys_cfg.get("t_embed_frequencies", 8)),
             adam_eps=float(sys_cfg.get("adam_eps", 1e-8)),
+        )
+    if learner_type == "dare_cql":
+        dare = cfg.get("dare") or {}
+        return _build_qmix_cql(
+            cfg,
+            dataset,
+            learner_cls=DareLearner,
+            extra_kwargs={
+                "reference_hidden_dim": int(dare.get("reference_hidden_dim", 64)),
+                "reference_max_updates": int(dare.get("reference_max_updates", 20_000)),
+                "reference_patience": int(dare.get("reference_patience", 5)),
+                "reference_eval_every": int(dare.get("reference_eval_every", 1000)),
+                "stats_interval": int(dare.get("stats_interval", 1000)),
+                "stats_samples": int(dare.get("stats_samples", 10_000)),
+                "stats_batch_size": int(dare.get("stats_batch_size", 256)),
+                "max_exchanges": int(dare.get("max_exchanges", 0)),
+                "seed": int(cfg["seed"]),
+            },
+        )
+    if learner_type == "mapex":
+        pex = cfg.get("pex") or {}
+        return _build_qmix_cql(
+            cfg,
+            dataset,
+            learner_cls=MaPEXLearner,
+            extra_kwargs={
+                "actor_learning_rate": float(pex.get("actor_learning_rate", 3e-4)),
+                "entropy_alpha": float(pex.get("entropy_alpha", 0.01)),
+                "pex_temperature": float(pex.get("temperature", 0.1)),
+                "actor_init": str(pex.get("actor_init", "scratch")),
+            },
+        )
+    if learner_type == "enoto":
+        enoto = cfg.get("enoto") or {}
+        return _build_qmix_cql(
+            cfg,
+            dataset,
+            learner_cls=ENOTOLearner,
+            extra_kwargs={
+                "ensemble_size": int(enoto.get("ensemble_size", 10)),
+                "actor_learning_rate": float(enoto.get("actor_learning_rate", 3e-4)),
+                "entropy_alpha": float(enoto.get("entropy_alpha", 0.01)),
+                "sunrise_temperature": float(enoto.get("sunrise_temperature", 1.0)),
+                "ucb_lambda": float(enoto.get("ucb_lambda", 1.0)),
+                "bootstrap_p": float(enoto.get("bootstrap_p", 0.5)),
+                "candidate_count": int(enoto.get("candidate_count", enoto.get("ensemble_size", 10))),
+                "seed": int(cfg["seed"]),
+            },
         )
     if learner_type == "so2":
         so2 = cfg.get("so2") or {}

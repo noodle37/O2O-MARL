@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from ackf.learner import ACKFLearner
+from dare.learner import DareLearner
 from data.vault_dataset import print_dataset_stats
 from fsr.learner import FSRLearner
 from macal.learner import MaCalQLLearner
@@ -45,6 +46,12 @@ def offline_checkpoint_names(learner_type: str, seed: Any) -> List[str]:
         stem = "mac_flow"
     elif lt == "fsr":
         stem = "fsr"
+    elif lt == "dare_cql":
+        stem = "dare_cql"
+    elif lt == "mapex":
+        stem = "mapex"
+    elif lt == "enoto":
+        stem = "enoto"
     else:
         stem = "ovmse_paper"
     return [f"{stem}_seed{seed}_best.pt", f"{stem}_seed{seed}.pt"]
@@ -260,6 +267,11 @@ def _mean_stats(rows: List[Dict[str, float]]) -> Dict[str, float]:
 
 
 def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
+    if str(cfg.get("learner_type", "")).lower() == "sage":
+        from sage.runner import run_sage_online
+
+        run_sage_online(cfg, offline_ckpt=offline_ckpt)
+        return
     offline_data = load_vault_dataset(cfg)
     print_dataset_stats(offline_data, label="online_offline_vault")
     learner = build_learner(cfg, offline_data)
@@ -409,6 +421,15 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
             )
         if hasattr(learner, "prepare_online_start"):
             learner.prepare_online_start()
+
+    if isinstance(learner, DareLearner) and not learner.dare_reference_trained:
+        dare = cfg.get("dare") or {}
+        default_reference = os.path.join(resolve_path(cfg.get("checkpoint_dir")), "dare_reference.pt")
+        learner.train_dare_reference(
+            offline_data,
+            cache_path=str(resolve_path(dare.get("reference_path") or default_reference)),
+            batch_size=int(cfg.get("batch_size", 128)),
+        )
 
     rollout_policy = learner
     # ROAD outer controller: picks the offline episode fraction for each period.
@@ -762,7 +783,17 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
                 all_filled = train_batch["filled"][..., 0].sum()
                 off_filled = train_batch["filled"][:offline_bs, :, 0].sum()
                 eff_offline_frac = float(off_filled / all_filled.clamp(min=1.0))
-            if isinstance(learner, MaCalQLLearner):
+            if isinstance(learner, DareLearner):
+                logs = learner.train_on_batch(
+                    train_batch,
+                    cql_weight=online_cql,
+                    use_ovm=False,
+                    t_env=t_env,
+                    episode_delta=episode_delta_i,
+                    offline_bs=offline_bs,
+                )
+                logs.update(learner.maybe_update_dare_statistics(offline_data, online_buffer, rng))
+            elif isinstance(learner, MaCalQLLearner):
                 logs = learner.train_on_batch(
                     train_batch,
                     t_env=t_env,
@@ -814,6 +845,9 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
                 "ackf/",
                 "so2/",
                 "tcpa/",
+                "dare/",
+                "mapex/",
+                "enoto/",
             )
             if any(k.startswith(tracked_prefixes) for k in logs):
                 train_stats.append(

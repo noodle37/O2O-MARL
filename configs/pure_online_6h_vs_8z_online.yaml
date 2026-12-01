@@ -1,0 +1,70 @@
+# Pure online QMIX on SMAC v1 6h_vs_8z, for the offline-preference validity
+# experiment.
+#
+# This is the counterpart of configs/ovmse_6h_vs_8z_online.yaml: same offline
+# checkpoint, same recipe, same budget, and the only difference is that the
+# online phase uses no offline mechanism at all -- no offline value in the
+# learning target, no conservative term, no mixing of offline data.
+#
+# It still starts from the offline weights, so "pure online" here means the
+# online phase does not depend on offline knowledge; it does not mean the
+# agents never saw offline data.
+system_name: "prefval pure_online 6h_vs_8z"
+seed: 1
+wandb_project: og-marl
+phase: online
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: false
+checkpoint_dir: checkpoints/prefval_6h_vs_8z/pure_online
+checkpoint_path: checkpoints/6h_vs_8z_road_macal_20261106/road_6h_vs_8z/seed1/offline/ovmse_paper_seed1_best.pt
+log_path: checkpoints/prefval_6h_vs_8z/pure_online/online.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 6h_vs_8z
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 0.0
+  softmax_temp: 0.5
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  online_cql_weight: 0.0
+  mixing_ratio: 0.0
+  lambda_memory_end: 0.1
+  lambda_anneal_steps: 200000
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 3000000
+  test_interval: 10000
+  use_ovm: false
+
+transfer:
+  mode: full_td
+
+ovm_diag:
+  ckpt_every: 500000

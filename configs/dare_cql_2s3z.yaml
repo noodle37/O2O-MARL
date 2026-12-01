@@ -1,0 +1,69 @@
+system_name: "MaDARE-CQL 2s3z seed1"
+learner_type: dare_cql
+seed: 1
+wandb_project: og-marl
+phase: online
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 2
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: false
+checkpoint_dir: checkpoints/dare_cql_2s3z/seed1/offline
+checkpoint_path: checkpoints/ovmse_ogmarl_2s3z_medium/ovmse_paper_seed1_best.pt
+behaviour_cache_dir: checkpoints/dare_cql_2s3z/seed1/offline/behaviour
+log_path: checkpoints/dare_cql_2s3z/seed1/offline/offline.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 2s3z
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 50
+  grad_norm_clip: 1.0
+  add_agent_id_to_obs: true
+  raw_cql: true
+  moderate_lambda: false
+  cql_weight: 0.05
+  online_cql_weight: 0.05
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.5
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 1000000
+  test_interval: 10000
+  checkpoint_dir: checkpoints/dare_cql_2s3z/seed1/online
+  log_path: checkpoints/dare_cql_2s3z/seed1/online/online.jsonl
+  use_ovm: false
+
+transfer:
+  mode: full_td
+  load_offline_nets: true
+
+dare:
+  reference_path: checkpoints/dare_cql_2s3z/seed1/offline/dare_reference.pt
+  reference_hidden_dim: 64
+  reference_max_updates: 20000
+  reference_patience: 5
+  reference_eval_every: 1000
+  stats_interval: 1000
+  stats_samples: 10000
+  stats_batch_size: 256
+  max_exchanges: 0

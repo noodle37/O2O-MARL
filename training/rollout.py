@@ -136,6 +136,11 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
     filled = torch.zeros(n, max_seq, 1, device=device)
     has_explored = "explored" in episodes[0]["steps"][0]
     explored = torch.zeros(n, max_seq, 1, device=device) if has_explored else None
+    has_bootstrap = "enoto_bootstrap" in episodes[0]["steps"][0]
+    ensemble_size = episodes[0]["steps"][0]["enoto_bootstrap"].size if has_bootstrap else 0
+    bootstrap = (
+        torch.zeros(n, max_seq, ensemble_size, device=device) if has_bootstrap else None
+    )
     for i, ep in enumerate(episodes):
         length = len(ep["steps"])
         for t, st in enumerate(ep["steps"]):
@@ -152,6 +157,8 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
             filled[i, t, 0] = 1.0
             if explored is not None and "explored" in st:
                 explored[i, t, 0] = float(np.any(st["explored"]))
+            if bootstrap is not None:
+                bootstrap[i, t] = torch.from_numpy(st["enoto_bootstrap"]).float()
         if length < max_seq:
             # Bootstrap slot: copy last obs/state, mark terminated, zero filled on pad step.
             obs[i, length] = obs[i, length - 1]
@@ -176,6 +183,8 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
         )
     if explored is not None:
         batch["explored"] = explored
+    if bootstrap is not None:
+        batch["enoto_bootstrap"] = bootstrap
     return batch
 
 
