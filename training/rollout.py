@@ -23,7 +23,9 @@ def td_terminated_flag(terminal: Dict[str, np.ndarray], info: Dict[str, Any]) ->
     return 1.0
 
 
-def collect_parallel(envs, learner: QMIXBase, eps: float) -> List[Dict[str, Any]]:
+def collect_parallel(
+    envs, learner: QMIXBase, eps: float, *, store_next: bool = False
+) -> List[Dict[str, Any]]:
     n = len(envs)
     states = [learner.new_episode_state() for _ in range(n)]
     episodes = [{"steps": [], "length": 0} for _ in range(n)]
@@ -68,11 +70,26 @@ def collect_parallel(envs, learner: QMIXBase, eps: float) -> List[Dict[str, Any]
                         states[i].pop("explored", [False] * len(agents)), dtype=bool
                     ),
                 }
+                execution = states[i].get("execution_embedding")
+                if execution is not None:
+                    step["execution_embedding"] = execution
+                    if episodes[i]["steps"]:
+                        episodes[i]["steps"][-1]["next_execution_embedding"] = execution
                 legals = legals_from_info(info, agents)
                 if legals is not None:
                     step["legals"] = np.stack([legals[a] for a in agents])
                 if "skill" in states[i]:
                     step["skill"] = int(states[i]["skill"])
+                if store_next and (all(terminal.values()) or all(trunc.values())):
+                    step["next_obs"] = np.stack([next_obs[a] for a in agents])
+                    step["next_state"] = next_info["state"]
+                    next_legals = legals_from_info(next_info, agents)
+                    if next_legals is not None:
+                        step["next_legals"] = np.stack([next_legals[a] for a in agents])
+                    if hasattr(learner, "execution_embedding"):
+                        step["next_execution_embedding"] = learner.execution_embedding(
+                            next_obs, states[i]
+                        )
                 episodes[i]["steps"].append(step)
                 obs_info[i] = (next_obs, next_info)
                 if all(terminal.values()) or all(trunc.values()):
@@ -140,6 +157,15 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
     explored = torch.zeros(n, max_seq, 1, device=device) if has_explored else None
     has_skill = "skill" in episodes[0]["steps"][0]
     skills = torch.zeros(n, max_seq, dtype=torch.long, device=device) if has_skill else None
+    has_execution = "execution_embedding" in episodes[0]["steps"][0]
+    execution_dim = (
+        int(np.asarray(episodes[0]["steps"][0]["execution_embedding"]).size)
+        if has_execution
+        else 0
+    )
+    execution_embeddings = (
+        torch.zeros(n, max_seq, execution_dim, device=device) if has_execution else None
+    )
     has_bootstrap = "enoto_bootstrap" in episodes[0]["steps"][0]
     ensemble_size = episodes[0]["steps"][0]["enoto_bootstrap"].size if has_bootstrap else 0
     bootstrap = (
@@ -165,6 +191,10 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
                 bootstrap[i, t] = torch.from_numpy(st["enoto_bootstrap"]).float()
             if skills is not None:
                 skills[i, t] = int(st["skill"])
+            if execution_embeddings is not None:
+                execution_embeddings[i, t] = torch.as_tensor(
+                    st["execution_embedding"], dtype=torch.float32, device=device
+                )
         if length < max_seq:
             # Bootstrap slot: copy last obs/state, mark terminated, zero filled on pad step.
             obs[i, length] = obs[i, length - 1]
@@ -175,6 +205,13 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
             filled[i, length, 0] = 0.0
             if skills is not None:
                 skills[i, length] = skills[i, length - 1]
+            if execution_embeddings is not None:
+                next_execution = ep["steps"][-1].get(
+                    "next_execution_embedding", ep["steps"][-1]["execution_embedding"]
+                )
+                execution_embeddings[i, length] = torch.as_tensor(
+                    next_execution, dtype=torch.float32, device=device
+                )
     batch = {
         "obs": obs,
         "actions": actions,
@@ -195,6 +232,8 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
         batch["enoto_bootstrap"] = bootstrap
     if skills is not None:
         batch["skills"] = skills
+    if execution_embeddings is not None:
+        batch["execution_embeddings"] = execution_embeddings
     return batch
 
 

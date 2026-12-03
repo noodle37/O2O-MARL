@@ -1,3 +1,15 @@
+# SAGE v2 (beta-VAE skill discovery + calibrated validity) on SMAC 6h_vs_8z, CFCQL Medium.
+#
+# Consistency with the OVMSE paper (AAMAS 2025, arXiv:2410.19450v3) is in the
+# training protocol only: offline 10M updates, online 3M env steps, 32 evaluation
+# episodes every 10k env steps, eps 1.0 -> 0.05 over 100k env steps.
+# Algorithm hyperparameters are SAGE's own (identical to SAGE v1 on this map):
+# CFCQL moderate-lambda offline CQL weight 50, lambda_TD 0.6, online CQL weight
+# 0.0, online offline-data fraction 0.1, protection weight 0.1, rho_min 0.01.
+# Trainer settings: Batch_Size_Run 8, Target_Update_Interval 200,
+# Grad_Norm_Clip 10.
+# SAGE-specific knobs (skill discovery, validity, calibration, protection) live
+# in the `sage` block and are logged to the jsonl at startup (phase=sage_params_*).
 system_name: "SAGE-CFCQL 6h_vs_8z seed1"
 seed: 1
 wandb_project: og-marl
@@ -46,18 +58,30 @@ system:
 
 sage:
   n_skills: 16
-  embedding_dim: 32
+  latent_dim: 32
   discovery_hidden_dim: 64
   segment_length: 10
   discovery_updates: 5000
   discovery_batch_size: 64
   discovery_learning_rate: 0.0005
-  commitment_weight: 0.25
-  distillation_weight: 1.0
+  beta_min: 0.0
+  beta_max: 1.0
+  beta_anneal_steps: 2000
+  kmeans_warmup: 100
+  kmeans_batches: 8
+  lambda_local: 1.0
+  mixture_head_weight: 1.0
+  freeze_prior: true
+  uniform_prior_weights: true
+  freeze_global_encoder: true
   probe_size: 32
+  probe_purity: 0.9
   validity_interval: 100
   validity_ema: 0.1
   validity_epsilon: 0.000001
+  kappa_thresh: 0.5
+  drift_patience: 5
+  reanchor_validity: 0.5
   rho_min: 0.01
   alpha: 1.0
   protection_weight: 0.1

@@ -1,4 +1,4 @@
-"""Skill-Validity-Guided Replay and Protection."""
+"""Skill-Guided Retention for offline-to-online MARL."""
 
 from sage.learner import SAGELearner
 

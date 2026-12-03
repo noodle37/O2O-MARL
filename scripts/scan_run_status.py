@@ -125,9 +125,6 @@ def main() -> None:
     lines: List[Tuple[str, str, Optional[float]]] = [
         ("主算法 SO2", "so2_5m_vs_6m", None),
         ("主算法 SO2 (2s3z)", "so2_2s3z", None),
-        ("TCPA 主矩阵 (5m_vs_6m, 6变体×3seed)", "tcpa_5m_vs_6m", 3_000_000),
-        ("TCPA (2s3z)", "tcpa_2s3z", 3_000_000),
-        ("TCPA 归因矩阵 (运行中, 10臂×1seed)", "tcpa_attrib_5m_vs_6m", 1_000_000),
         ("ROAD", "road_5m_vs_6m", None),
         ("MU-APR", "muapr_5m_vs_6m", None),
         ("SAPR", "sapr_5m_vs_6m", None),

@@ -1,0 +1,725 @@
+"""SAGE simplification variants.
+
+decouple: plain decentralized QMIX base, offline global-encoder skill labels,
+insertion TD contradiction weights, skill-weighted replay and the original
+envelope (execution conditioning removed).
+
+teammate: plain QMIX base, no discovery and no TD statistics; the offline KL
+protection is gated per transition and agent by how far the current teammates
+have moved from the offline reference policy.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections import deque
+from typing import Any, Dict, Optional
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from ovmse.cql import CQLLossMixin
+from ovmse.targets import build_td_lambda_targets
+from qmix.core import QMIXBase
+from qmix.networks import MarlcRNN, QMixer
+from sage.contradiction import ContradictionSignal
+from sage.envelope import SAGEEnvelope
+from sage.runner import (
+    _envelope,
+    _insert_episodes,
+    _log_params,
+    _prepare_discovery,
+    _replay_mass,
+    _sample_uniform_offline,
+    _seed,
+)
+from data.vault_dataset import EpisodeDataset, print_dataset_stats
+from training.evaluation import evaluate
+from training.factory import load_vault_dataset, make_env, make_logger
+from training.rollout import collect_parallel, merge_offline_online, stack_episodes
+from utils.checkpoint import load_qmix_checkpoint, save_qmix_checkpoint
+from utils.paths import resolve_path
+
+
+class _PlainBase(QMIXBase, CQLLossMixin):
+    """Unconditioned QMIX with the SAGE TD-lambda training step."""
+
+    def __init__(
+        self,
+        *,
+        n_agents: int,
+        n_actions: int,
+        obs_dim: int,
+        state_dim: int,
+        recurrent_layer_dim: int = 64,
+        mixer_embed_dim: int = 32,
+        mixer_hyper_dim: int = 64,
+        learning_rate: float = 1e-3,
+        gamma: float = 0.99,
+        td_lambda: float = 0.6,
+        grad_norm_clip: float = 10.0,
+        target_update_interval: int = 200,
+        batch_size_run: int = 1,
+        add_agent_id_to_obs: bool = True,
+        raw_cql: bool = False,
+        moderate_lambda: bool = True,
+        cql_weight: float = 50.0,
+        num_ood_actions: int = 100,
+        softmax_temp: float = 0.5,
+        alpha: float = 1.0,
+        protection_weight: float = 0.1,
+        device: str = "cuda",
+    ):
+        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
+        self.n_agents = int(n_agents)
+        self.n_actions = int(n_actions)
+        self.obs_dim = int(obs_dim)
+        self.state_dim = int(state_dim)
+        self.gamma = float(gamma)
+        self.td_lambda = float(td_lambda)
+        self.grad_norm_clip = float(grad_norm_clip)
+        self.target_update_interval = int(target_update_interval)
+        self.batch_size_run = int(batch_size_run)
+        self.add_agent_id_to_obs = bool(add_agent_id_to_obs)
+        self.raw_cql = bool(raw_cql)
+        self.moderate_lambda = bool(moderate_lambda)
+        self.cql_weight = float(cql_weight)
+        self.num_ood_actions = int(num_ood_actions)
+        self.softmax_temp = float(softmax_temp)
+        self.alpha = float(alpha)
+        self.protection_weight = float(protection_weight)
+        self.hidden_dim = int(recurrent_layer_dim)
+        self.sequential_explore = False
+
+        obs_in = self.obs_dim + self.n_actions
+        if self.add_agent_id_to_obs:
+            obs_in += self.n_agents
+        self.q_network = MarlcRNN(obs_in, self.hidden_dim, self.n_actions).to(self.device)
+        self.target_q_network = copy.deepcopy(self.q_network).to(self.device)
+        self.mixer = QMixer(
+            self.n_agents, self.state_dim, mixer_embed_dim, mixer_hyper_dim
+        ).to(self.device)
+        self.target_mixer = copy.deepcopy(self.mixer).to(self.device)
+        self.offline_q_network: Optional[MarlcRNN] = None
+        self.offline_mixer: Optional[QMixer] = None
+        self.optimizer = torch.optim.Adam(
+            list(self.q_network.parameters()) + list(self.mixer.parameters()),
+            lr=float(learning_rate),
+        )
+        self.behaviour_network = None
+        self.behaviour_optimizer = None
+        self._behaviour_trained = False
+        self.episode_counter = 0
+        self.last_target_update_episode = 0
+        self.training_step_ctr = 0
+        self.t_env = 0
+
+    def freeze_reference(self) -> None:
+        self.offline_q_network = copy.deepcopy(self.q_network).to(self.device)
+        self.offline_mixer = copy.deepcopy(self.mixer).to(self.device)
+        for network in (self.offline_q_network, self.offline_mixer):
+            network.eval()
+            for parameter in network.parameters():
+                parameter.requires_grad_(False)
+
+    def _reference_out(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        if self.offline_q_network is None:
+            raise RuntimeError("The frozen offline reference network is not loaded")
+        with torch.no_grad():
+            return self._unroll(
+                self.offline_q_network,
+                self._augment_obs(batch["obs"], batch["actions"]),
+                self._resets_from_batch(batch),
+            )
+
+    def _protection_loss(
+        self,
+        batch: Dict[str, torch.Tensor],
+        mac_out: torch.Tensor,
+        mask: torch.Tensor,
+        offline_bs: int,
+    ) -> tuple[torch.Tensor, Dict[str, float]]:
+        raise NotImplementedError
+
+    def train_on_batch(
+        self,
+        batch: Dict[str, torch.Tensor],
+        *,
+        t_env: Optional[int] = None,
+        episode_delta: int = 1,
+        offline_bs: int = 0,
+        protection_weight: Optional[float] = None,
+        cql_weight: Optional[float] = None,
+        **_: Any,
+    ) -> Dict[str, float]:
+        del t_env
+        actions = batch["actions"]
+        avail = batch["avail_actions"]
+        states = batch["state"]
+        rewards = batch["reward"]
+        terminated = batch["terminated"]
+        filled = batch["filled"]
+        term = terminated[:, :-1].float()
+        if term.dim() == 3 and term.shape[2] > 1:
+            term = term.max(dim=2, keepdim=True)[0]
+        mask = filled[:, :-1].float()
+        mask[:, 1:] = mask[:, 1:] * (1.0 - term[:, :-1])
+
+        with torch.no_grad():
+            target_mac_out = self._forward_qs(batch, target=True)
+        mac_out = self._forward_qs(batch)
+        chosen_q = torch.gather(mac_out, 3, actions.long())
+        mac_sel = torch.where(avail, mac_out, torch.tensor(-9999999.0, device=self.device))
+        max_actions = torch.argmax(mac_sel, dim=3, keepdim=True)
+        target_max_q = torch.gather(target_mac_out, 3, max_actions)
+        chosen_tot = self.mixer(chosen_q, states)
+        with torch.no_grad():
+            target_max_tot = self.target_mixer(target_max_q, states)
+            td_targets = build_td_lambda_targets(
+                rewards[:, :-1],
+                terminated[:, :-1].max(dim=2, keepdim=True)[0],
+                mask,
+                target_max_tot,
+                self.gamma,
+                self.td_lambda,
+            ).detach()
+        td_error = 0.5 * (chosen_tot[:, :-1] - td_targets) ** 2
+        td_loss = (td_error * mask).sum() / mask.sum().clamp(min=1.0)
+
+        cql_w = self.cql_weight if cql_weight is None else float(cql_weight)
+        cql_loss = chosen_tot.sum() * 0.0
+        if cql_w > 0.0:
+            if self.raw_cql:
+                cql_loss = self._compute_macql_loss(mac_out, batch, chosen_tot, mask)
+            else:
+                cql_loss = self._compute_cfcql_loss(mac_out, batch, chosen_tot, mask)
+        protection, protection_stats = self._protection_loss(batch, mac_out, mask, offline_bs)
+        eta = self.protection_weight if protection_weight is None else float(protection_weight)
+        loss = td_loss + cql_w * cql_loss + eta * protection
+        self.training_step_ctr += 1
+        self.optimizer.zero_grad()
+        loss.backward()
+        grad_norm = torch.tensor(0.0, device=self.device)
+        if self.grad_norm_clip > 0:
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                list(self.q_network.parameters()) + list(self.mixer.parameters()),
+                self.grad_norm_clip,
+            )
+        self.optimizer.step()
+        self.episode_counter += int(episode_delta)
+        if (
+            self.episode_counter - self.last_target_update_episode
+        ) / self.target_update_interval >= 1.0:
+            self.target_q_network.load_state_dict(self.q_network.state_dict())
+            self.target_mixer.load_state_dict(self.mixer.state_dict())
+            self.last_target_update_episode = self.episode_counter
+        return {
+            "loss": float(loss.detach().item()),
+            "sage/td_loss": float(td_loss.detach().item()),
+            "cql_loss": float(cql_loss.detach().item()),
+            "sage/protection_kl": float(protection.detach().item()),
+            "sage/protection_weight": float(eta),
+            "sage/offline_fraction": float(offline_bs / max(batch["obs"].shape[0], 1)),
+            "grad_norm": float(grad_norm.detach().item()),
+            "mean_chosen_q_values": float(chosen_tot.detach().mean().item()),
+            **protection_stats,
+        }
+
+
+class DecoupledSAGELearner(_PlainBase):
+    """Direction 1: skill partitions and contradiction weights on a plain base."""
+
+    def __init__(self, *, discovery, ema_rate: float = 0.1, rho_min: float = 0.01,
+                 shrinkage_count: int = 1000, envelope: Optional[SAGEEnvelope] = None,
+                 **kwargs: Any):
+        super().__init__(**kwargs)
+        self.discovery = discovery
+        self.discovery.freeze()
+        self.n_skills = int(discovery.n_skills)
+        self.signal = ContradictionSignal(
+            self.n_skills,
+            ema_rate=ema_rate,
+            rho_min=rho_min,
+            shrinkage_count=shrinkage_count,
+        )
+        self.skill_weights = torch.ones(self.n_skills, device=self.device)
+        self.envelope = envelope or SAGEEnvelope(protection_start=self.protection_weight)
+        self.td_baselines_ready = False
+        self.td_baseline_skills = torch.ones(self.n_skills, device=self.device)
+
+    def _protection_loss(
+        self,
+        batch: Dict[str, torch.Tensor],
+        mac_out: torch.Tensor,
+        mask: torch.Tensor,
+        offline_bs: int,
+    ) -> tuple[torch.Tensor, Dict[str, float]]:
+        zero = mac_out.sum() * 0.0
+        if offline_bs <= 0 or self.offline_q_network is None:
+            return zero, {}
+        reference_out = self._reference_out(batch)
+        avail = batch["avail_actions"]
+        current_log = F.log_softmax(
+            mac_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
+        )
+        reference_log = F.log_softmax(
+            reference_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
+        )
+        reference_prob = reference_log.exp()
+        kl = (reference_prob * (reference_log - current_log)).sum(dim=-1).sum(dim=-1)
+        offline_rows = torch.zeros(batch["obs"].shape[0], device=self.device)
+        offline_rows[:offline_bs] = 1.0
+        base_mask = mask[..., 0] * offline_rows.unsqueeze(1)
+        skills = batch["skills"][:, :-1].long()
+        loss = zero
+        logs: Dict[str, float] = {}
+        for skill in range(self.n_skills):
+            skill_mask = base_mask * (skills == skill)
+            if not bool(skill_mask.any()):
+                continue
+            skill_kl = (kl[:, :-1] * skill_mask).sum() / skill_mask.sum().clamp(min=1.0)
+            loss = loss + self.skill_weights[skill] * skill_kl
+            logs[f"sage/protection_kl_z{skill}"] = float(skill_kl.detach().item())
+        return loss, logs
+
+    @torch.no_grad()
+    def insertion_td2(
+        self, batch: Dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mac_out = self._forward_qs(batch)
+        target_out = self._forward_qs(batch, target=True)
+        actions = batch["actions"].long()
+        chosen_q = torch.gather(mac_out[:, :-1], 3, actions[:, :-1])
+        next_legal = batch["avail_actions"][:, 1:]
+        next_actions = target_out[:, 1:].masked_fill(~next_legal, -1e9).argmax(
+            dim=3, keepdim=True
+        )
+        next_q = torch.gather(target_out[:, 1:], 3, next_actions)
+        chosen_tot = self.mixer(chosen_q, batch["state"][:, :-1])
+        next_tot = self.target_mixer(next_q, batch["state"][:, 1:])
+        terminated = batch["terminated"][:, :-1]
+        if terminated.dim() == 3 and terminated.shape[2] > 1:
+            terminated = terminated.max(dim=2, keepdim=True)[0]
+        bootstrap = 1.0 - terminated.float()
+        target = batch["reward"][:, :-1] + self.gamma * bootstrap * next_tot
+        td2 = (target - chosen_tot).pow(2).squeeze(-1)
+        mask = batch["filled"][:, :-1, 0] > 0.5
+        return td2, mask, batch["skills"][:, :-1].long()
+
+    @torch.no_grad()
+    def calibrate_td_baselines(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
+        td2, mask, skills = self.insertion_td2(batch)
+        values = td2[mask]
+        labels = skills[mask]
+        if values.numel() == 0:
+            raise RuntimeError("Cannot calibrate SAGE on an empty offline batch")
+        baselines = []
+        logs: Dict[str, float] = {}
+        for skill in range(self.n_skills):
+            selected = values[labels == skill]
+            if selected.numel() == 0:
+                raise RuntimeError(f"TD calibration batch has no transitions for skill {skill}")
+            baseline = float(selected.mean().item())
+            if not np.isfinite(baseline) or baseline <= 1e-12:
+                raise RuntimeError(f"Invalid TD baseline for skill {skill}: {baseline}")
+            baselines.append(baseline)
+            logs[f"sage/td_baseline_z{skill}"] = baseline
+        self.td_baseline_skills = torch.tensor(baselines, device=self.device)
+        self.signal.set_baselines(np.asarray(baselines))
+        self.td_baselines_ready = True
+        return logs
+
+    def record_insertions(self, skills: torch.Tensor, td2: torch.Tensor) -> int:
+        return int(
+            self.signal.insert(skills.detach().cpu().numpy(), td2.detach().cpu().numpy())
+        )
+
+    def update_decision_weights(self) -> Dict[str, float]:
+        self.signal.update_weights()
+        self.skill_weights = torch.tensor(
+            self.signal.weights, dtype=torch.float32, device=self.device
+        )
+        logs = {
+            "sage/sigma_mean": float(self.signal.sigma.mean()),
+            "sage/skill_weight_mean": float(self.signal.weights.mean()),
+            "sage/skill_weight_min": float(self.signal.weights.min()),
+            "sage/contradiction_denominator": float(self.signal.denominator),
+        }
+        for skill in range(self.n_skills):
+            logs[f"sage/sigma_z{skill}"] = float(self.signal.sigma[skill])
+            logs[f"sage/skill_weight_z{skill}"] = float(self.signal.weights[skill])
+            logs[f"sage/insertion_count_z{skill}"] = float(self.signal.counts[skill])
+        return logs
+
+    def reset_online_state(self) -> None:
+        if not self.td_baselines_ready:
+            raise RuntimeError("Decoupled SAGE online requires calibrated offline TD baselines")
+        self.signal.reset()
+        self.skill_weights = torch.ones(self.n_skills, device=self.device)
+        self.envelope.reset()
+
+    def describe(self) -> Dict[str, float]:
+        logs = {
+            "sage/sigma_mean": float(self.signal.sigma.mean()),
+            "sage/skill_weight_mean": float(self.signal.weights.mean()),
+            "sage/skill_weight_min": float(self.signal.weights.min()),
+            "sage/contradiction_denominator": float(self.signal.denominator),
+            "sage/envelope_gain": float(self.envelope.gain),
+            "sage/eval_delta": float(self.envelope.last_delta),
+        }
+        for skill in range(self.n_skills):
+            logs[f"sage/sigma_z{skill}"] = float(self.signal.sigma[skill])
+            logs[f"sage/skill_weight_z{skill}"] = float(self.signal.weights[skill])
+        return logs
+
+    def state_dicts(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "sage_contradiction": self.signal.state_dict(),
+            "sage_envelope": self.envelope.state_dict(),
+            "sage_td_baselines_ready": bool(self.td_baselines_ready),
+            "sage_td_baseline_skills": self.td_baseline_skills.detach().cpu(),
+        }
+        if self.offline_q_network is not None:
+            payload["offline_q_network"] = self.offline_q_network.state_dict()
+        if self.offline_mixer is not None:
+            payload["offline_mixer"] = self.offline_mixer.state_dict()
+        return payload
+
+    def load_offline_state(self, payload: Dict[str, Any]) -> None:
+        if "offline_q_network" in payload or "offline_mixer" in payload:
+            self.freeze_reference()
+            if "offline_q_network" in payload:
+                self.offline_q_network.load_state_dict(payload["offline_q_network"])
+            if "offline_mixer" in payload:
+                self.offline_mixer.load_state_dict(payload["offline_mixer"])
+        if "sage_td_baseline_skills" in payload:
+            self.td_baseline_skills = payload["sage_td_baseline_skills"].to(self.device)
+        self.td_baselines_ready = bool(payload.get("sage_td_baselines_ready", False))
+        if "sage_contradiction" in payload:
+            self.signal.load_state_dict(payload["sage_contradiction"])
+            self.skill_weights = torch.tensor(
+                self.signal.weights, dtype=torch.float32, device=self.device
+            )
+        if "sage_envelope" in payload:
+            self.envelope.load_state_dict(payload["sage_envelope"])
+
+
+class TeammateGateLearner(_PlainBase):
+    """Direction 3: per-transition teammate-consistency gate on the offline KL."""
+
+    def __init__(self, *, gate_beta: float = 1.0, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.gate_beta = float(gate_beta)
+        self._last_gate_stats: Dict[str, float] = {}
+
+    def _protection_loss(
+        self,
+        batch: Dict[str, torch.Tensor],
+        mac_out: torch.Tensor,
+        mask: torch.Tensor,
+        offline_bs: int,
+    ) -> tuple[torch.Tensor, Dict[str, float]]:
+        zero = mac_out.sum() * 0.0
+        if offline_bs <= 0 or self.offline_q_network is None:
+            return zero, {}
+        avail = batch["avail_actions"][:, :-1]
+        reference_out = self._reference_out(batch)[:, :-1]
+        with torch.no_grad():
+            target_out = self._forward_qs(batch, target=True)[:, :-1]
+            reference_log = F.log_softmax(
+                reference_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
+            )
+            target_log = F.log_softmax(
+                target_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
+            )
+            reference_prob = reference_log.exp()
+            teammate_kl = (reference_prob * (reference_log - target_log)).sum(dim=-1)
+            agent_valid = avail.any(dim=-1).float()
+            valid_kl = teammate_kl * agent_valid
+            total = valid_kl.sum(dim=-1, keepdim=True)
+            count = agent_valid.sum(dim=-1, keepdim=True)
+            others_mean = (total - valid_kl) / (count - agent_valid).clamp(min=1.0)
+            gate = torch.exp(-self.gate_beta * others_mean)
+        current_log = F.log_softmax(
+            mac_out[:, :-1].masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
+        )
+        kl_self = (reference_prob * (reference_log - current_log)).sum(dim=-1)
+        offline_rows = torch.zeros(batch["obs"].shape[0], device=self.device)
+        offline_rows[:offline_bs] = 1.0
+        weight = mask[..., 0].unsqueeze(-1) * offline_rows.view(-1, 1, 1) * agent_valid
+        denom = weight.sum().clamp(min=1.0)
+        loss = (gate * kl_self * weight).sum() / denom
+        with torch.no_grad():
+            stats = {
+                "sage/gate_mean": float((gate * weight).sum().item() / denom.item()),
+                "sage/gate_min": float(gate[weight > 0.5].min().item())
+                if bool((weight > 0.5).any())
+                else 1.0,
+                "sage/teammate_kl_mean": float((valid_kl * weight).sum().item() / denom.item()),
+                "sage/protection_kl_raw": float((kl_self * weight).sum().item() / denom.item()),
+            }
+        self._last_gate_stats = stats
+        return loss, stats
+
+    def describe(self) -> Dict[str, float]:
+        return dict(self._last_gate_stats)
+
+
+def _variant_learner(
+    cfg: Dict[str, Any],
+    dataset: EpisodeDataset,
+    variant: str,
+    discovery=None,
+) -> _PlainBase:
+    system = cfg["system"]
+    block = cfg.get("sage") or {}
+    stats = dataset.stats
+    common = dict(
+        n_agents=stats.n_agents,
+        n_actions=stats.n_actions,
+        obs_dim=stats.obs_dim,
+        state_dim=stats.state_dim,
+        recurrent_layer_dim=int(system.get("recurrent_layer_dim", 64)),
+        mixer_embed_dim=int(system.get("mixer_embed_dim", 32)),
+        mixer_hyper_dim=int(system.get("mixer_hyper_dim", 64)),
+        learning_rate=float(system.get("learning_rate", 1e-3)),
+        gamma=float(system.get("discount", 0.99)),
+        td_lambda=float(system.get("td_lambda", 0.6)),
+        grad_norm_clip=float(system.get("grad_norm_clip", 10.0)),
+        target_update_interval=int(system.get("target_update_interval", 200)),
+        batch_size_run=int(cfg.get("batch_size_run", 1)),
+        add_agent_id_to_obs=bool(system.get("add_agent_id_to_obs", True)),
+        raw_cql=bool(system.get("raw_cql", False)),
+        moderate_lambda=bool(system.get("moderate_lambda", True)),
+        cql_weight=float(system.get("cql_weight", 50.0)),
+        num_ood_actions=int(system.get("num_ood_actions", 100)),
+        softmax_temp=float(system.get("softmax_temp", 0.5)),
+        alpha=float(block.get("alpha", 1.0)),
+        protection_weight=float(block.get("protection_weight_start", 0.1)),
+        device=str(system.get("device", "cuda")),
+    )
+    if variant == "decouple":
+        return DecoupledSAGELearner(
+            discovery=discovery,
+            ema_rate=float(block.get("ema_rate", 0.1)),
+            rho_min=float(block.get("rho_min", 0.01)),
+            shrinkage_count=int(block.get("shrinkage_count", 1000)),
+            envelope=_envelope(block),
+            **common,
+        )
+    if variant == "teammate":
+        return TeammateGateLearner(
+            gate_beta=float(block.get("gate_beta", 1.0)),
+            **common,
+        )
+    raise ValueError(f"Unknown SAGE variant: {variant}")
+
+
+def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
+    if variant not in ("decouple", "teammate"):
+        raise ValueError(f"Unknown SAGE variant: {variant}")
+    _seed(int(cfg["seed"]))
+    dataset = load_vault_dataset(cfg)
+    print_dataset_stats(dataset, label=f"sage_{variant}_offline_vault")
+    logger = make_logger(cfg)
+    discovery = None
+    replay = None
+    if variant == "decouple":
+        discovery, replay = _prepare_discovery(cfg, dataset, logger)
+    _log_params(cfg, logger, dataset, replay, phase=f"sage_{variant}_params_online")
+    learner = _variant_learner(cfg, dataset, variant, discovery)
+    checkpoint = str(resolve_path(cfg.get("checkpoint_path")))
+    load_qmix_checkpoint(checkpoint, learner, load_optimizer=False)
+    learner.target_q_network.load_state_dict(learner.q_network.state_dict())
+    learner.target_mixer.load_state_dict(learner.mixer.state_dict())
+    if learner.offline_q_network is None or learner.offline_mixer is None:
+        learner.freeze_reference()
+    online_cql = float(cfg["system"].get("online_cql_weight", 0.0))
+    if online_cql > 0.0:
+        raise ValueError("SAGE variants require online_cql_weight=0 (no behaviour prior)")
+
+    block = cfg.get("sage") or {}
+    rho_min = float(block.get("rho_min", 0.01))
+    signal_interval = int(block.get("signal_interval", 100))
+    batch_size = int(cfg.get("batch_size", 128))
+    batch_size_run = int(cfg.get("batch_size_run", 1))
+    envs = [make_env(cfg, seed=int(cfg["seed"]) + i) for i in range(batch_size_run)]
+    eval_env_seed = int(cfg.get("eval_env_seed", 0) or 0)
+    eval_env = make_env(cfg, seed=eval_env_seed) if eval_env_seed > 0 else envs[0]
+    rng = np.random.default_rng(int(cfg["seed"]) + 1)
+    online_buffer = deque(maxlen=int(cfg.get("buffer_size", 5000)))
+    t_max = int(cfg["t_max"])
+    test_interval = int(cfg.get("test_interval", 10_000))
+    num_eval = int(cfg.get("num_eval_episodes", 32))
+    count_updates = bool(cfg.get("count_updates", False))
+    eps_start = float(cfg["system"].get("eps_start", 1.0))
+    eps_min = float(cfg["system"].get("eps_min", 0.05))
+    eps_decay = float(cfg["system"].get("eps_decay_steps", 100_000))
+    t_env = 0
+    online_updates = 0
+    last_test_t = -test_interval
+    best_return = float("-inf")
+    checkpoint_dir = resolve_path(cfg.get("checkpoint_dir"))
+    learner.batch_size_run = batch_size_run
+    envelope = _envelope(block) if variant == "teammate" else learner.envelope
+    if variant == "teammate":
+        envelope.feedback = False
+    constant_protection = float(block.get("protection_weight_start", 0.1))
+
+    if variant == "decouple":
+        calibration_size = int(block.get("calibration_batch_size", 128))
+        calibration_rng = np.random.default_rng(int(cfg["seed"]) + 73)
+        calibration_probabilities = replay.probabilities(
+            torch.ones(learner.n_skills, device=learner.device), 0.0
+        )
+        calibration_batch = replay.sample(
+            calibration_size,
+            calibration_probabilities,
+            calibration_rng,
+            learner.device,
+            ensure_each_skill=True,
+        )
+        baseline_logs = learner.calibrate_td_baselines(calibration_batch)
+        logger.write(
+            baseline_logs | {"t_env": 0, "phase": "sage_td_calibration"}, force=True
+        )
+        learner.reset_online_state()
+    print(
+        f"[sage-{variant}] online checkpoint={checkpoint} "
+        f"signal_interval={signal_interval}",
+        flush=True,
+    )
+
+    def protection_at(t: int) -> float:
+        if variant == "teammate":
+            return constant_protection
+        return learner.envelope.protection_weight(t, t_max)
+
+    def run_evaluation(phase: str) -> None:
+        nonlocal best_return
+        evaluation = evaluate(eval_env, learner, num_eval, t_env, cfg)
+        envelope.update(float(evaluation["evaluation/win_rate"]), t_env, t_max)
+        logger.write(
+            evaluation
+            | learner.describe()
+            | {
+                "t_env": t_env,
+                "phase": phase,
+                "transfer/mode": f"sage_{variant}",
+                "sage/lambda_base": envelope.base_protection(t_env, t_max),
+                "sage/lambda_total": protection_at(t_env),
+                "sage/replay_offline_fraction": envelope.offline_fraction(t_env, t_max),
+            },
+            force=True,
+        )
+        mean_return = float(evaluation["evaluation/mean_episode_return"])
+        if checkpoint_dir and mean_return > best_return:
+            best_return = mean_return
+            save_qmix_checkpoint(
+                checkpoint_dir,
+                learner,
+                include_optimizer=True,
+                extra={"seed": int(cfg["seed"]), "t_env": t_env, "phase": phase},
+                default_name=f"sage_{variant}_online_seed{cfg['seed']}_best.pt",
+            )
+
+    while t_env < t_max:
+        if test_interval > 0 and t_env - last_test_t >= test_interval:
+            last_test_t = t_env
+            run_evaluation(f"sage_{variant}_online")
+        epsilon = learner.linear_epsilon(t_env, eps_start, eps_min, eps_decay)
+        episodes = collect_parallel(
+            envs, learner, epsilon, store_next=(variant == "decouple")
+        )
+        if variant == "decouple":
+            inserted = _insert_episodes(learner, episodes, dataset.stats.max_seq_length)
+            if inserted == 0:
+                raise RuntimeError("Collected episodes contained no insertion transitions")
+        for episode in episodes:
+            online_buffer.append(episode)
+            if not count_updates:
+                t_env += int(episode["length"])
+            learner.t_env = t_env
+        if len(online_buffer) < batch_size:
+            continue
+        fraction = envelope.offline_fraction(t_env, t_max)
+        offline_bs = int(round(batch_size * fraction))
+        offline_bs = min(max(offline_bs, 0), batch_size - 1)
+        online_bs = batch_size - offline_bs
+        picked = rng.choice(len(online_buffer), size=online_bs, replace=False)
+        online_batch = stack_episodes(
+            [online_buffer[int(index)] for index in picked],
+            dataset.stats.max_seq_length,
+            learner.device,
+        )
+        if offline_bs > 0:
+            if variant == "decouple":
+                if bool(block.get("uniform_replay", False)):
+                    offline_batch = _sample_uniform_offline(
+                        dataset, replay, offline_bs, rng, learner.device
+                    )
+                else:
+                    probabilities = replay.probabilities(learner.skill_weights, rho_min)
+                    offline_batch = replay.sample(offline_bs, probabilities, rng, learner.device)
+            else:
+                offline_batch = dataset.sample(offline_bs, rng, device=learner.device)
+            train_batch = merge_offline_online(offline_batch, online_batch, fraction)
+        else:
+            train_batch = online_batch
+        logs = learner.train_on_batch(
+            train_batch,
+            t_env=t_env,
+            episode_delta=batch_size_run,
+            offline_bs=offline_bs,
+            protection_weight=protection_at(t_env),
+            cql_weight=online_cql,
+        )
+        online_updates += 1
+        if count_updates:
+            t_env += 1
+            learner.t_env = t_env
+        signal_logs = {}
+        if variant == "decouple" and online_updates % signal_interval == 0:
+            signal_logs = learner.update_decision_weights()
+        replay_mass = _replay_mass(train_batch, offline_bs) if variant == "decouple" else {}
+        row = logs | signal_logs | replay_mass | {
+            "t_env": t_env,
+            "online_buffer": len(online_buffer),
+            "online_updates": online_updates,
+            "sage/replay_offline_fraction": float(fraction),
+            "sage/envelope_gain": float(envelope.gain),
+            "phase": f"sage_{variant}_online",
+            "transfer/mode": f"sage_{variant}",
+        }
+        force_log = bool(signal_logs) or online_updates % 50 == 0
+        logger.write(row, force=force_log)
+        if online_updates % 50 == 0:
+            extra = (
+                f"weight_mean={learner.skill_weights.mean().item():.4f}"
+                if variant == "decouple"
+                else f"gate_mean={learner._last_gate_stats.get('sage/gate_mean', 1.0):.4f}"
+            )
+            print(
+                f"[sage-{variant}] online t_env={t_env} updates={online_updates} "
+                f"offline={offline_bs}/{batch_size} {extra}",
+                flush=True,
+            )
+    if test_interval > 0:
+        run_evaluation(f"sage_{variant}_online_final")
+    if checkpoint_dir:
+        save_qmix_checkpoint(
+            checkpoint_dir,
+            learner,
+            include_optimizer=True,
+            extra={
+                "seed": int(cfg["seed"]),
+                "t_env": t_env,
+                "phase": f"sage_{variant}_online",
+            },
+            default_name=f"sage_{variant}_online_seed{cfg['seed']}.pt",
+        )
+    print(
+        f"[sage-{variant}] online complete t_env={t_env} best_return={best_return}",
+        flush=True,
+    )
