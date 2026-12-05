@@ -1,7 +1,7 @@
-# SAGE partition-semantics control arm partA: held-out teammate action prediction (arm A, unchanged labels).
+# SAGE partition-semantics control, condition 'obskmeans': local-observation k-means, k=16 (no action information in the features).
 # Copied from configs/sage_val_uniform_5m_vs_6m.yaml; only system_name,
 # checkpoint_dir, log_path and sage.skill_data_path differ, plus stop_at.
-system_name: SAGE-partA 5m_vs_6m seed1
+system_name: SAGE-partition_obskmeans 5m_vs_6m seed1
 seed: 1
 wandb_project: og-marl
 phase: online
@@ -16,10 +16,10 @@ batch_size_run: 8
 test_interval: 10000
 num_eval_episodes: 32
 save_best_checkpoint: true
-checkpoint_dir: checkpoints/sage_partA_5m_vs_6m/seed1
+checkpoint_dir: checkpoints/sage_partition_obskmeans_5m_vs_6m/seed1
 behaviour_cache_dir: checkpoints/sage_5m_vs_6m/seed1/behaviour
 checkpoint_path: checkpoints/dare_o2o_20261115/5m_vs_6m/offline/ovmse_paper_seed1.pt
-log_path: checkpoints/sage_partA_5m_vs_6m/seed1/online.jsonl
+log_path: checkpoints/sage_partition_obskmeans_5m_vs_6m/seed1/online.jsonl
 task:
   source: cfcql
   env: smac_v1
@@ -63,7 +63,7 @@ sage:
   lambda_local: 1.0
   temperature: 1.0
   discovery_path: checkpoints/sage_5m_vs_6m/seed1/sage_categorical_discovery_seed1.pt
-  skill_data_path: checkpoints/sage_partA_5m_vs_6m/skill_data.pt
+  skill_data_path: checkpoints/sage_partition_obskmeans_5m_vs_6m/skill_data.pt
   ema_rate: 0.1
   signal_interval: 100
   rho_min: 0.01

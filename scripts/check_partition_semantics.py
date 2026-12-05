@@ -32,9 +32,10 @@ if str(ROOT) not in sys.path:
 
 from sage.networks import SkillDecoder, augment_observations, unroll_cell  # noqa: E402
 
-ARM_A_SKILL_DATA = "checkpoints/sage_partA_5m_vs_6m/skill_data.pt"
-ARM_B_SKILL_DATA = "checkpoints/sage_partB_5m_vs_6m/skill_data.pt"
-ARM_C_SKILL_DATA = "checkpoints/sage_partC_5m_vs_6m/skill_data.pt"
+CONDITIONS = (
+    ("teammate", "checkpoints/sage_partition_teammate_5m_vs_6m/skill_data.pt"),
+    ("obskmeans", "checkpoints/sage_partition_obskmeans_5m_vs_6m/skill_data.pt"),
+)
 
 N_SKILLS = 16
 LATENT_DIM = 32
@@ -231,7 +232,7 @@ def main() -> None:
     add_agent_id = True
     results = []
     mutual_information = {}
-    for name, path in (("A", ARM_A_SKILL_DATA), ("B", ARM_B_SKILL_DATA), ("C", ARM_C_SKILL_DATA)):
+    for name, path in CONDITIONS:
         payload = torch.load(ROOT / path, map_location="cpu", weights_only=False)
         labels = payload["episode_skills"].long().to(device)
         print(f"[{name}] labels {tuple(labels.shape)} from {path}", flush=True)
@@ -241,9 +242,9 @@ def main() -> None:
 
     baseline = run_arm(
         "obs_only",
-        ARM_A_SKILL_DATA,
+        dict(CONDITIONS)["teammate"],
         dataset,
-        torch.load(ROOT / ARM_A_SKILL_DATA, map_location="cpu", weights_only=False)["episode_skills"].long().to(device),
+        torch.load(ROOT / dict(CONDITIONS)["teammate"], map_location="cpu", weights_only=False)["episode_skills"].long().to(device),
         add_agent_id,
         device,
         use_label=False,
@@ -252,21 +253,17 @@ def main() -> None:
 
     order = {row["arm"]: row["last50_holdout_mean"] for row in results}
     print("\n=== 3.3 operational check (held-out reconstruction loss, lower = more semantics) ===")
-    for name in ("A", "B", "C", "obs_only"):
+    for name in ("teammate", "obskmeans", "obs_only"):
         print(f"arm {name}: {order[name]:.4f} (final {results[[r['arm'] for r in results].index(name)]['final_holdout']:.4f})")
-    print(
-        "expected ordering A < B < C: "
-        f"{'holds' if order['A'] < order['B'] < order['C'] else 'does not hold'}"
-    )
     print("\n=== label / teammate-action mutual information ===")
-    for name in ("A", "B", "C"):
+    for name in ("teammate", "obskmeans"):
         entry = mutual_information[name]
         print(
             f"arm {name}: MI={entry['mutual_information_nats']:.4f} nats "
             f"(-log p(a|z)={entry['neg_log_lik_given_label']:.4f}, "
             f"-log p(a)={entry['neg_log_lik_marginal']:.4f})"
         )
-    out_path = ROOT / "checkpoints" / "sage_partB_5m_vs_6m" / "semantics_check.json"
+    out_path = ROOT / "checkpoints" / "sage_partition_obskmeans_5m_vs_6m" / "semantics_check.json"
     with open(out_path, "w", encoding="utf-8") as handle:
         json.dump(
             {"arms": {row["arm"]: row for row in results}, "mutual_information": mutual_information},
