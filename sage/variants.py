@@ -754,6 +754,12 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
     rng = np.random.default_rng(int(cfg["seed"]) + 1)
     online_buffer = deque(maxlen=int(cfg.get("buffer_size", 5000)))
     t_max = int(cfg["t_max"])
+    # Optional early stop that only bounds the training loop. It is never passed
+    # to the envelope, so the offline-fraction and protection-weight schedules
+    # keep using t_max and the run stays comparable with a full t_max run that
+    # was cut at the same point.
+    stop_at = cfg.get("stop_at")
+    stop_at = int(stop_at) if stop_at else None
     test_interval = int(cfg.get("test_interval", 10_000))
     num_eval = int(cfg.get("num_eval_episodes", 32))
     count_updates = bool(cfg.get("count_updates", False))
@@ -876,7 +882,7 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
                 default_name=f"sage_{variant}_online_seed{cfg['seed']}_best.pt",
             )
 
-    while t_env < t_max:
+    while t_env < t_max and (stop_at is None or t_env < stop_at):
         if test_interval > 0 and t_env - last_test_t >= test_interval:
             last_test_t = t_env
             run_evaluation(f"sage_{variant}_online")
