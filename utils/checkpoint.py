@@ -268,3 +268,91 @@ def load_qmix_checkpoint(
             system.load_offline_state(ckpt)
     print(f"Loaded QMIX checkpoint from {path}")
     return ckpt
+
+
+def save_resume_state(
+    path: str,
+    system: Any,
+    *,
+    t_env: int,
+    rng: Optional[Any] = None,
+    extra: Optional[Dict[str, Any]] = None,
+    default_name: str = "resume.pt",
+) -> str:
+    """Persist a run so that it can be restarted from `t_env`.
+
+    Weights, target networks, the optimizer and the step counter are what a
+    restart needs to continue the same trajectory; the RNG state is stored too,
+    so the restarted run draws the same numbers the original would have drawn.
+    Learner-specific state (the SAGE skill weights, the protection envelope, the
+    TD baselines) rides along through `state_dicts()`.
+    """
+    path = _checkpoint_file_path(path, default_name)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    payload: Dict[str, Any] = {
+        "q_network": system.q_network.state_dict(),
+        "mixer": system.mixer.state_dict(),
+        "target_q_network": system.target_q_network.state_dict(),
+        "target_mixer": system.target_mixer.state_dict(),
+        "training_step_ctr": int(getattr(system, "training_step_ctr", 0)),
+        "t_env": int(t_env),
+    }
+    if hasattr(system, "state_dicts"):
+        for key, value in system.state_dicts().items():
+            payload.setdefault(key, value)
+    optimizer = getattr(system, "optimizer", None)
+    if optimizer is not None:
+        payload["optimizer"] = optimizer.state_dict()
+    if rng is not None:
+        payload["rng_state"] = rng.bit_generator.state
+    payload["extra"] = dict(extra or {})
+    torch.save(payload, path)
+    print(f"Saved resume state to {path} (t_env={int(t_env)})")
+    return path
+
+
+def load_resume_state(
+    path: str,
+    system: Any,
+    *,
+    map_location: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Restore a resume state into `system` and return t_env / rng / extra."""
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError(f"FATAL: resume state not found at '{path}'.")
+    if map_location is None:
+        map_location = getattr(system, "device", "cpu")
+    payload = torch.load(path, map_location=map_location, weights_only=False)
+
+    required = ("q_network", "mixer", "target_q_network", "target_mixer")
+    missing = [key for key in required if key not in payload]
+    if missing:
+        raise KeyError(f"Resume state '{path}' is missing keys: {missing}")
+
+    system.q_network.load_state_dict(payload["q_network"])
+    system.mixer.load_state_dict(payload["mixer"])
+    system.target_q_network.load_state_dict(payload["target_q_network"])
+    system.target_mixer.load_state_dict(payload["target_mixer"])
+    optimizer = getattr(system, "optimizer", None)
+    if optimizer is not None and "optimizer" in payload:
+        optimizer.load_state_dict(payload["optimizer"])
+    if "training_step_ctr" in payload:
+        system.training_step_ctr = int(payload["training_step_ctr"])
+    if hasattr(system, "load_fsr_state"):
+        system.load_fsr_state(payload)
+    if hasattr(system, "load_offline_state"):
+        system.load_offline_state(payload)
+
+    out: Dict[str, Any] = {
+        "t_env": int(payload.get("t_env", 0)),
+        "extra": payload.get("extra", {}) or {},
+    }
+    if payload.get("rng_state") is not None:
+        rng = np.random.default_rng()
+        rng.bit_generator.state = payload["rng_state"]
+        out["rng"] = rng
+    print(f"Loaded resume state from {path} (t_env={out['t_env']})")
+    return out

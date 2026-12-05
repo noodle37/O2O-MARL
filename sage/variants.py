@@ -25,6 +25,7 @@ from qmix.core import QMIXBase
 from qmix.networks import MarlcRNN, QMixer
 from sage.contradiction import ContradictionSignal
 from sage.envelope import SAGEEnvelope
+from sage.explore import MODES, ModeAwareExplorer, obs_input
 from sage.runner import (
     _envelope,
     _insert_episodes,
@@ -69,6 +70,7 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         softmax_temp: float = 0.5,
         alpha: float = 1.0,
         protection_weight: float = 0.1,
+        sequential_explore: bool = False,
         device: str = "cuda",
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
@@ -90,7 +92,7 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         self.alpha = float(alpha)
         self.protection_weight = float(protection_weight)
         self.hidden_dim = int(recurrent_layer_dim)
-        self.sequential_explore = False
+        self.sequential_explore = bool(sequential_explore)
 
         obs_in = self.obs_dim + self.n_actions
         if self.add_agent_id_to_obs:
@@ -232,11 +234,23 @@ class DecoupledSAGELearner(_PlainBase):
 
     def __init__(self, *, discovery, ema_rate: float = 0.1, rho_min: float = 0.01,
                  shrinkage_count: int = 1000, envelope: Optional[SAGEEnvelope] = None,
+                 weight_mode: str = "real", shuffle_seed: int = 0,
+                 explore_mode: str = "none", explore_confidence: float = 0.0,
+                 explore_reference=None, explore_reference_threshold: float = 0.0,
+                 explore_control: bool = True, explore_seed: int = 0,
                  **kwargs: Any):
         super().__init__(**kwargs)
+        if weight_mode not in ("real", "uniform", "shuffle"):
+            raise ValueError(f"Unknown SAGE weight_mode: {weight_mode}")
+        self.weight_mode = weight_mode
+        self.shuffle_seed = int(shuffle_seed)
         self.discovery = discovery
         self.discovery.freeze()
         self.n_skills = int(discovery.n_skills)
+        self.weight_permutation = torch.as_tensor(
+            np.random.default_rng(self.shuffle_seed).permutation(self.n_skills),
+            dtype=torch.long,
+        )
         self.signal = ContradictionSignal(
             self.n_skills,
             ema_rate=ema_rate,
@@ -247,6 +261,93 @@ class DecoupledSAGELearner(_PlainBase):
         self.envelope = envelope or SAGEEnvelope(protection_start=self.protection_weight)
         self.td_baselines_ready = False
         self.td_baseline_skills = torch.ones(self.n_skills, device=self.device)
+        if explore_mode not in MODES:
+            raise ValueError(f"Unknown SAGE explore_mode: {explore_mode}")
+        self.explore_mode = str(explore_mode)
+        self._explore_rng = np.random.default_rng(int(explore_seed))
+        self.explorer = (
+            None
+            if self.explore_mode == "none"
+            else ModeAwareExplorer(
+                discovery,
+                mode=self.explore_mode,
+                confidence=float(explore_confidence),
+                reference=explore_reference,
+                reference_threshold=float(explore_reference_threshold),
+                control=bool(explore_control),
+            )
+        )
+
+    @torch.no_grad()
+    def select_actions_eval(
+        self,
+        observations: Dict[str, np.ndarray],
+        legals: Dict[str, np.ndarray],
+        eps: float,
+        state: Optional[Dict[str, Any]] = None,
+        trace: Optional[Dict[str, Any]] = None,
+        env_state=None,
+    ) -> Dict[str, int]:
+        """Greedy joint action, then one constrained flip when one is due.
+
+        Falls back to the base policy whenever the structured path does not
+        apply: evaluation rollouts (no per-env state), eps <= 0, or the
+        teammate-freeze / trace diagnostics of the base implementation.
+        """
+        explorer = self.explorer
+        if (
+            explorer is None
+            or state is None
+            or env_state is None
+            or eps <= 0.0
+            or trace is not None
+            or getattr(self, "coop_frozen_set", frozenset())
+        ):
+            return super().select_actions_eval(
+                observations, legals, eps, state, trace, env_state
+            )
+        agents = sorted(observations.keys())
+        rnn_state = state["rnn"]
+        last_actions = state["last"]
+        greedy = np.zeros(len(agents), dtype=np.int64)
+        legal_tensors = []
+        for i, agent in enumerate(agents):
+            obs_in = obs_input(
+                observations[agent],
+                last_actions.get(agent),
+                i,
+                n_actions=self.n_actions,
+                n_agents=self.n_agents,
+                add_agent_id=self.add_agent_id_to_obs,
+                device=self.device,
+            )
+            q, rnn_state[agent] = self.q_network(obs_in, rnn_state.get(agent))
+            legal = torch.from_numpy(legals[agent]).bool().to(self.device)
+            legal_tensors.append(legal)
+            greedy[i] = int(torch.argmax(q[0].masked_fill(~legal, -1e9)).item())
+        attempt = explorer.begin_step(state, env_state, eps)
+        flipped = None
+        if attempt:
+            flipped = explorer.propose(
+                state["explore"],
+                greedy_joint=greedy,
+                legals=legal_tensors,
+                observations=observations,
+                last_actions=last_actions,
+                agents=agents,
+                rng=self._explore_rng,
+            )
+        joint = greedy.copy()
+        if flipped is not None:
+            joint[flipped[0]] = flipped[1]
+        for i, agent in enumerate(agents):
+            last_actions[agent] = int(joint[i])
+        state["explored"] = [
+            flipped is not None and i == flipped[0] for i in range(len(agents))
+        ]
+        explorer.commit(state, joint)
+        explorer.record(eps, flipped is not None)
+        return {agent: int(joint[i]) for i, agent in enumerate(agents)}
 
     def _protection_loss(
         self,
@@ -274,13 +375,37 @@ class DecoupledSAGELearner(_PlainBase):
         skills = batch["skills"][:, :-1].long()
         loss = zero
         logs: Dict[str, float] = {}
+        present_ids: list[int] = []
+        present_kls: list[torch.Tensor] = []
         for skill in range(self.n_skills):
             skill_mask = base_mask * (skills == skill)
             if not bool(skill_mask.any()):
                 continue
             skill_kl = (kl[:, :-1] * skill_mask).sum() / skill_mask.sum().clamp(min=1.0)
-            loss = loss + self.skill_weights[skill] * skill_kl
             logs[f"sage/protection_kl_z{skill}"] = float(skill_kl.detach().item())
+            if self.weight_mode == "real":
+                loss = loss + self.skill_weights[skill] * skill_kl
+            else:
+                present_ids.append(skill)
+                present_kls.append(skill_kl)
+        if present_kls:
+            kl_vec = torch.stack(present_kls)
+            ids = torch.as_tensor(present_ids, device=self.device)
+            real_w = self.skill_weights.index_select(0, ids)
+            if self.weight_mode == "uniform":
+                used_w = torch.ones_like(real_w)
+            else:
+                perm = self.weight_permutation.to(self.device)
+                used_w = self.skill_weights.index_select(0, perm.index_select(0, ids))
+            real_sum = (real_w * kl_vec).sum()
+            used_sum = (used_w * kl_vec).sum()
+            # detached rescale keeps total protection strength equal to the real
+            # arm batch-by-batch; only the distribution across skills differs
+            scale = (real_sum / used_sum.clamp(min=1e-12)).detach()
+            loss = scale * used_sum
+            logs["sage/weight_scale"] = float(scale.item())
+            logs["sage/weight_used_mean"] = float(used_w.mean().item())
+            logs["sage/weight_used_min"] = float(used_w.min().item())
         return loss, logs
 
     @torch.no_grad()
@@ -466,6 +591,70 @@ class TeammateGateLearner(_PlainBase):
         return dict(self._last_gate_stats)
 
 
+class GlobalKLLearner(_PlainBase):
+    """Skill-free CFCQL base with a global offline-KL protection.
+
+    No discovery, no skill replay, no contradiction signal. The protection is a
+    single masked mean of the reference KL over all offline transitions; kl_mode
+    "none" disables it entirely.
+    """
+
+    def __init__(self, *, kl_mode: str = "global", **kwargs: Any):
+        super().__init__(**kwargs)
+        if kl_mode not in ("global", "none"):
+            raise ValueError(f"Unknown GlobalKLLearner kl_mode: {kl_mode}")
+        self.kl_mode = kl_mode
+        self._last_protection_stats: Dict[str, float] = {}
+
+    def _protection_loss(
+        self,
+        batch: Dict[str, torch.Tensor],
+        mac_out: torch.Tensor,
+        mask: torch.Tensor,
+        offline_bs: int,
+    ) -> tuple[torch.Tensor, Dict[str, float]]:
+        zero = mac_out.sum() * 0.0
+        if self.kl_mode == "none" or offline_bs <= 0 or self.offline_q_network is None:
+            self._last_protection_stats = {}
+            return zero, {}
+        reference_out = self._reference_out(batch)
+        avail = batch["avail_actions"]
+        current_log = F.log_softmax(
+            mac_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
+        )
+        reference_log = F.log_softmax(
+            reference_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
+        )
+        reference_prob = reference_log.exp()
+        kl = (reference_prob * (reference_log - current_log)).sum(dim=-1).sum(dim=-1)
+        offline_rows = torch.zeros(batch["obs"].shape[0], device=self.device)
+        offline_rows[:offline_bs] = 1.0
+        base_mask = mask[..., 0] * offline_rows.unsqueeze(1)
+        loss = (kl[:, :-1] * base_mask).sum() / base_mask.sum().clamp(min=1.0)
+        stats = {"sage/protection_kl_global": float(loss.detach().item())}
+        self._last_protection_stats = stats
+        return loss, stats
+
+    def describe(self) -> Dict[str, float]:
+        return dict(self._last_protection_stats)
+
+    def state_dicts(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if self.offline_q_network is not None:
+            payload["offline_q_network"] = self.offline_q_network.state_dict()
+        if self.offline_mixer is not None:
+            payload["offline_mixer"] = self.offline_mixer.state_dict()
+        return payload
+
+    def load_offline_state(self, payload: Dict[str, Any]) -> None:
+        if "offline_q_network" in payload or "offline_mixer" in payload:
+            self.freeze_reference()
+            if "offline_q_network" in payload:
+                self.offline_q_network.load_state_dict(payload["offline_q_network"])
+            if "offline_mixer" in payload:
+                self.offline_mixer.load_state_dict(payload["offline_mixer"])
+
+
 def _variant_learner(
     cfg: Dict[str, Any],
     dataset: EpisodeDataset,
@@ -497,6 +686,7 @@ def _variant_learner(
         softmax_temp=float(system.get("softmax_temp", 0.5)),
         alpha=float(block.get("alpha", 1.0)),
         protection_weight=float(block.get("protection_weight_start", 0.1)),
+        sequential_explore=bool(block.get("sequential_explore", False)),
         device=str(system.get("device", "cuda")),
     )
     if variant == "decouple":
@@ -506,6 +696,15 @@ def _variant_learner(
             rho_min=float(block.get("rho_min", 0.01)),
             shrinkage_count=int(block.get("shrinkage_count", 1000)),
             envelope=_envelope(block),
+            weight_mode=str(block.get("weight_mode", "real")),
+            shuffle_seed=int(block.get("shuffle_seed", int(cfg.get("seed", 0)) + 1000)),
+            explore_mode=str(block.get("explore_mode", "none")),
+            explore_confidence=float(block.get("explore_confidence", 0.0)),
+            explore_reference_threshold=float(
+                block.get("explore_reference_threshold", 0.0)
+            ),
+            explore_control=bool(block.get("explore_control", True)),
+            explore_seed=int(cfg.get("seed", 0)) + 977,
             **common,
         )
     if variant == "teammate":
@@ -513,11 +712,16 @@ def _variant_learner(
             gate_beta=float(block.get("gate_beta", 1.0)),
             **common,
         )
+    if variant == "globalkl":
+        return GlobalKLLearner(
+            kl_mode=str(block.get("kl_mode", "global")),
+            **common,
+        )
     raise ValueError(f"Unknown SAGE variant: {variant}")
 
 
 def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
-    if variant not in ("decouple", "teammate"):
+    if variant not in ("decouple", "teammate", "globalkl"):
         raise ValueError(f"Unknown SAGE variant: {variant}")
     _seed(int(cfg["seed"]))
     dataset = load_vault_dataset(cfg)
@@ -562,7 +766,7 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
     best_return = float("-inf")
     checkpoint_dir = resolve_path(cfg.get("checkpoint_dir"))
     learner.batch_size_run = batch_size_run
-    envelope = _envelope(block) if variant == "teammate" else learner.envelope
+    envelope = learner.envelope if variant == "decouple" else _envelope(block)
     if variant == "teammate":
         envelope.feedback = False
     constant_protection = float(block.get("protection_weight_start", 0.1))
@@ -590,11 +794,59 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
         f"signal_interval={signal_interval}",
         flush=True,
     )
+    if variant == "decouple":
+        print(
+            f"[sage-decouple] weight_mode={learner.weight_mode} "
+            f"shuffle_seed={learner.shuffle_seed} "
+            f"permutation={learner.weight_permutation.tolist()}",
+            flush=True,
+        )
+        logger.write(
+            {
+                "phase": "sage_weight_mode",
+                "t_env": 0,
+                "sage/weight_mode": learner.weight_mode,
+                "sage/shuffle_seed": learner.shuffle_seed,
+                "sage/weight_permutation": learner.weight_permutation.tolist(),
+            },
+            force=True,
+        )
+    explorer = getattr(learner, "explorer", None)
+    explore_mode = getattr(learner, "explore_mode", "none")
+    if variant == "decouple":
+        print(
+            f"[sage-decouple] explore_mode={explore_mode} "
+            f"sequential_explore={learner.sequential_explore}",
+            flush=True,
+        )
+        logger.write(
+            {
+                "phase": "sage_explore_mode",
+                "t_env": 0,
+                "sage/explore_mode": explore_mode,
+                "sage/sequential_explore": bool(learner.sequential_explore),
+                "sage/explore_confidence": float(
+                    block.get("explore_confidence", 0.0)
+                ),
+                "sage/explore_control": bool(block.get("explore_control", True)),
+            },
+            force=True,
+        )
+    if variant == "globalkl":
+        print(f"[sage-globalkl] kl_mode={learner.kl_mode}", flush=True)
+        logger.write(
+            {
+                "phase": "sage_kl_mode",
+                "t_env": 0,
+                "sage/kl_mode": learner.kl_mode,
+            },
+            force=True,
+        )
 
     def protection_at(t: int) -> float:
         if variant == "teammate":
             return constant_protection
-        return learner.envelope.protection_weight(t, t_max)
+        return envelope.protection_weight(t, t_max)
 
     def run_evaluation(phase: str) -> None:
         nonlocal best_return
@@ -683,7 +935,8 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
         if variant == "decouple" and online_updates % signal_interval == 0:
             signal_logs = learner.update_decision_weights()
         replay_mass = _replay_mass(train_batch, offline_bs) if variant == "decouple" else {}
-        row = logs | signal_logs | replay_mass | {
+        explore_logs = explorer.snapshot() if explorer is not None else {}
+        row = logs | signal_logs | replay_mass | explore_logs | {
             "t_env": t_env,
             "online_buffer": len(online_buffer),
             "online_updates": online_updates,
@@ -695,11 +948,18 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
         force_log = bool(signal_logs) or online_updates % 50 == 0
         logger.write(row, force=force_log)
         if online_updates % 50 == 0:
-            extra = (
-                f"weight_mean={learner.skill_weights.mean().item():.4f}"
-                if variant == "decouple"
-                else f"gate_mean={learner._last_gate_stats.get('sage/gate_mean', 1.0):.4f}"
-            )
+            if variant == "decouple":
+                extra = f"weight_mean={learner.skill_weights.mean().item():.4f}"
+                if explorer is not None:
+                    snap = explorer.snapshot()
+                    extra += (
+                        f" flip_rate={snap['sage/explore_accepted_rate']:.4f}"
+                        f" boost={snap['sage/explore_boost']:.3f}"
+                    )
+            elif variant == "teammate":
+                extra = f"gate_mean={learner._last_gate_stats.get('sage/gate_mean', 1.0):.4f}"
+            else:
+                extra = f"protection_kl={learner._last_protection_stats.get('sage/protection_kl_global', 0.0):.4f}"
             print(
                 f"[sage-{variant}] online t_env={t_env} updates={online_updates} "
                 f"offline={offline_bs}/{batch_size} {extra}",

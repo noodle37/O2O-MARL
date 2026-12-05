@@ -34,7 +34,13 @@ from sapr.probe import probe_prior_utility
 from training.evaluation import evaluate
 from training.factory import build_learner, load_vault_dataset, make_env, make_logger
 from training.rollout import collect_parallel, merge_offline_online, stack_episodes
-from utils.checkpoint import load_trainer_snapshot, save_qmix_checkpoint, save_trainer_snapshot
+from utils.checkpoint import (
+    load_resume_state,
+    load_trainer_snapshot,
+    save_qmix_checkpoint,
+    save_resume_state,
+    save_trainer_snapshot,
+)
 from utils.paths import resolve_path
 
 
@@ -278,7 +284,7 @@ def _mean_stats(rows: List[Dict[str, float]]) -> Dict[str, float]:
 def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
     if str(cfg.get("learner_type", "")).lower() == "sage":
         variant = str((cfg.get("sage") or {}).get("variant", "base")).lower()
-        if variant in ("decouple", "teammate"):
+        if variant in ("decouple", "teammate", "globalkl"):
             from sage.variants import run_variant_online
 
             run_variant_online(cfg, variant)
@@ -323,6 +329,16 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
     resume_fork = cfg.get("resume_fork")
     branch = _fork_branch(cfg)
     fork_extra: Dict[str, Any] = {}
+
+    # Restart support: the online phase continues from the last saved state.
+    # The live replay buffer is not part of that state, so after a restart it
+    # refills from fresh rollouts.
+    resume_dir = resolve_path(cfg.get("checkpoint_dir"))
+    resume_path = cfg.get("resume_path")
+    if not resume_path and bool(cfg.get("resume", True)) and resume_dir:
+        resume_path = os.path.join(resume_dir, f"online_seed{cfg['seed']}_last.pt")
+    resume_path = str(resolve_path(resume_path)) if resume_path else ""
+    resumed = bool(resume_path) and os.path.isfile(resume_path)
 
     batch_size_run = int(cfg.get("batch_size_run", 1))
     envs = [make_env(cfg, seed=int(cfg["seed"]) + i) for i in range(batch_size_run)]
@@ -617,12 +633,24 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
     if resume_fork:
         # t_env / online_buffer / rng already restored from the snapshot above.
         pass
+    elif resumed:
+        # t_env / rng are restored from the resume state right below; the
+        # replay buffer starts empty and refills from fresh rollouts.
+        online_buffer = deque(maxlen=buffer_size)
     else:
         rng = np.random.default_rng(int(cfg["seed"]) + 1)
         online_buffer = deque(maxlen=buffer_size)
         t_env = 0
         learner.t_env = 0
         last_test_t = -test_interval
+    if resumed:
+        state = load_resume_state(resume_path, learner, map_location=learner.device)
+        t_env = int(state["t_env"])
+        learner.t_env = t_env
+        last_test_t = t_env
+        if state.get("rng") is not None:
+            rng = state["rng"]
+        print(f"[resume] online continues from {resume_path} at t_env={t_env}", flush=True)
     learner.batch_size_run = batch_size_run
 
     # Experiment 3: replay selection. When a mode other than "uniform" is
@@ -741,6 +769,14 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
             )
             logger.write(eval_row, force=True)
             train_stats = []
+            if resume_path:
+                save_resume_state(
+                    resume_path,
+                    learner,
+                    t_env=t_env,
+                    rng=rng,
+                    extra={"seed": int(cfg["seed"]), "phase": "online"},
+                )
             if fork_at > 0 and t_env >= fork_at:
                 # Fork point reached: freeze the shared state and stop. The branches
                 # resume from this snapshot and only differ in the ranking weight.

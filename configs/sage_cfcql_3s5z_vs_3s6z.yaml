@@ -1,0 +1,107 @@
+# SAGE v2 (beta-VAE skill discovery + calibrated validity) on SMAC 3s5z_vs_3s6z,
+# OG-MARL core SMACv1 Medium split.
+#
+# Data source: task.source = og_marl.  The CFCQL prior-work vault carries only
+# 2s3z / 3s_vs_5z / 5m_vs_6m / 6h_vs_8z (the maps of CFCQL paper Table 3), while
+# the OG-MARL core archive ships Good / Medium / Poor for 3s5z_vs_3s6z.  Medium
+# is the split the OVMSE paper used for this map (996,699 filled steps).
+#
+# Step accounting: in the offline phase t_env advances by the number of filled
+# timesteps in the sampled batch, so t_max counts dataset timesteps consumed,
+# not gradient updates.  Offline t_max 10,000,000 is ~10 passes over the
+# Medium split, matching the OVMSE config for this map (9,966,990 = 10 x
+# 996,699) and the SAGE CFCQL configs on 5m_vs_6m / 6h_vs_8z (10M).
+#
+# Batch settings follow the CFCQL reference config for this map
+# (batch_size_run 4, buffer_size 2500, batch_size 64); the SAGE block is the
+# same as on 5m_vs_6m / 6h_vs_8z.  data_device is cpu because the padded
+# 3s5z_vs_3s6z Medium split does not fit in 11 GB of GPU memory.
+system_name: "SAGE-CFCQL 3s5z_vs_3s6z seed1"
+seed: 1
+wandb_project: og-marl
+phase: offline
+learner_type: sage
+t_max: 10000000
+buffer_size: 2500
+batch_size: 64
+batch_size_run: 4
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+resume: true
+checkpoint_dir: checkpoints/sage_cfcql_3s5z_vs_3s6z/seed1
+behaviour_cache_dir: checkpoints/sage_cfcql_3s5z_vs_3s6z/seed1/behaviour
+checkpoint_path: checkpoints/sage_cfcql_3s5z_vs_3s6z/seed1/sage_seed1.pt
+log_path: checkpoints/sage_cfcql_3s5z_vs_3s6z/seed1/offline.jsonl
+
+task:
+  source: og_marl
+  env: smac_v1
+  scenario: 3s5z_vs_3s6z
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+sage:
+  n_skills: 16
+  latent_dim: 32
+  discovery_hidden_dim: 64
+  segment_length: 10
+  discovery_updates: 5000
+  discovery_batch_size: 64
+  discovery_learning_rate: 0.0005
+  beta_min: 0.0
+  beta_max: 1.0
+  beta_anneal_steps: 2000
+  kmeans_warmup: 100
+  kmeans_batches: 8
+  lambda_local: 1.0
+  mixture_head_weight: 1.0
+  freeze_prior: true
+  uniform_prior_weights: true
+  freeze_global_encoder: true
+  probe_size: 32
+  probe_purity: 0.9
+  validity_interval: 100
+  validity_ema: 0.1
+  validity_epsilon: 0.000001
+  kappa_thresh: 0.5
+  drift_patience: 5
+  reanchor_validity: 0.5
+  rho_min: 0.01
+  alpha: 1.0
+  protection_weight: 0.1
+  offline_fraction_start: 0.1
+  offline_fraction_end: 0.1
+  offline_fraction_anneal_steps: 0
+
+online:
+  t_max: 1000000
+  test_interval: 10000
+  checkpoint_dir: checkpoints/sage_cfcql_3s5z_vs_3s6z/seed1
+  log_path: checkpoints/sage_cfcql_3s5z_vs_3s6z/seed1/online.jsonl
+
+transfer:
+  mode: continue

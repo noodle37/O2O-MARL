@@ -16,7 +16,12 @@ from macal.learner import MaCalQLLearner
 from macflow.learner import MACFlowLearner
 from training.evaluation import evaluate
 from training.factory import build_learner, load_vault_dataset, make_env, make_logger
-from utils.checkpoint import load_qmix_checkpoint, save_qmix_checkpoint
+from utils.checkpoint import (
+    load_qmix_checkpoint,
+    load_resume_state,
+    save_qmix_checkpoint,
+    save_resume_state,
+)
 from utils.paths import resolve_path
 
 
@@ -81,6 +86,24 @@ def run_offline(cfg: Dict[str, Any]) -> str:
         else "ovmse_paper"
     )
 
+    # Restart support: an interrupted offline phase continues from the last
+    # saved state instead of replaying the whole dataset.
+    resume_enabled = bool(cfg.get("resume", True))
+    resume_path = (
+        os.path.join(ckpt_dir, f"{ckpt_prefix}_seed{cfg['seed']}_last.pt")
+        if ckpt_dir
+        else ""
+    )
+    if resume_enabled and resume_path and os.path.isfile(resume_path):
+        state = load_resume_state(resume_path, learner, map_location=learner.device)
+        t_env = int(state["t_env"])
+        learner.t_env = t_env
+        last_test_t = t_env
+        best_return = float(state["extra"].get("best_return", best_return))
+        if state.get("rng") is not None:
+            rng = state["rng"]
+        print(f"[resume] offline continues from {resume_path} at t_env={t_env}", flush=True)
+
     while t_env < t_max:
         if test_interval > 0 and t_env - last_test_t >= test_interval:
             last_test_t = t_env
@@ -104,6 +127,18 @@ def run_offline(cfg: Dict[str, Any]) -> str:
                         },
                         default_name=f"{ckpt_prefix}_seed{cfg['seed']}_best.pt",
                     )
+            if resume_enabled and resume_path:
+                save_resume_state(
+                    resume_path,
+                    learner,
+                    t_env=t_env,
+                    rng=rng,
+                    extra={
+                        "seed": int(cfg["seed"]),
+                        "best_return": best_return,
+                        "phase": "offline",
+                    },
+                )
 
         batch = dataset.sample(batch_size, rng, device=learner.device)
         filled = int(batch["filled"][:, :-1].sum().item())

@@ -1,0 +1,80 @@
+# SAGE dir12 weight-assignment validation: uniform arm, 6h_vs_8z.
+# Identical to sage_dir12 except sage.weight_mode. uniform/shuffle rescale
+# per batch to match the real arm total protection strength.
+system_name: SAGE-val uniform 6h_vs_8z seed1
+seed: 1
+wandb_project: og-marl
+phase: online
+learner_type: sage
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/sage_val_uniform_6h_vs_8z/seed1
+behaviour_cache_dir: checkpoints/sage_6h_vs_8z/seed1/behaviour
+checkpoint_path: checkpoints/ovmse_6h_vs_8z_3seeds_20261106/seed1/offline/ovmse_paper_seed1.pt
+log_path: checkpoints/sage_val_uniform_6h_vs_8z/seed1/online.jsonl
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 6h_vs_8z
+  dataset: Medium
+system:
+  learning_rate: 0.001
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+sage:
+  variant: decouple
+  uniform_replay: true
+  eval_feedback: false
+  n_skills: 16
+  latent_dim: 32
+  discovery_hidden_dim: 64
+  segment_length: 10
+  discovery_updates: 5000
+  discovery_batch_size: 64
+  discovery_learning_rate: 0.0005
+  beta: 0.0
+  usage_weight: 0.01
+  lambda_local: 1.0
+  temperature: 1.0
+  discovery_path: checkpoints/sage_6h_vs_8z/seed1/sage_categorical_discovery_seed1.pt
+  skill_data_path: checkpoints/sage_6h_vs_8z/seed1/sage_categorical_skill_data_seed1.pt
+  ema_rate: 0.1
+  signal_interval: 100
+  rho_min: 0.01
+  shrinkage_count: 1000
+  alpha: 1.0
+  calibration_batch_size: 128
+  offline_fraction_start: 0.5
+  offline_fraction_end: 0.1
+  early_fraction: 0.2
+  protection_weight_start: 0.1
+  protection_weight_end: 0.01
+  late_fraction: 0.5
+  degrading_delta: -0.02
+  plateau_delta: 0.005
+  weight_mode: uniform
+transfer:
+  mode: continue

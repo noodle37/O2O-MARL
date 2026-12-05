@@ -17,7 +17,12 @@ from sage.replay import SkillData, SkillReplay, build_skill_data, take_episodes
 from training.evaluation import evaluate
 from training.factory import load_vault_dataset, make_env, make_logger
 from training.rollout import collect_parallel, merge_offline_online, stack_episodes
-from utils.checkpoint import load_qmix_checkpoint, save_qmix_checkpoint
+from utils.checkpoint import (
+    load_qmix_checkpoint,
+    load_resume_state,
+    save_qmix_checkpoint,
+    save_resume_state,
+)
 from utils.paths import resolve_path
 
 _VERSION = "sage_categorical_soft_v1"
@@ -327,6 +332,25 @@ def run_sage_offline(cfg: Dict[str, Any]) -> str:
     best_path: Optional[str] = None
     t_env = 0
     last_test_t = -test_interval
+
+    # Restart support: an interrupted offline phase continues from the last
+    # saved state instead of replaying the whole dataset.
+    resume_enabled = bool(cfg.get("resume", True))
+    resume_path = (
+        os.path.join(checkpoint_dir, f"sage_seed{cfg['seed']}_last.pt")
+        if checkpoint_dir
+        else ""
+    )
+    if resume_enabled and resume_path and os.path.isfile(resume_path):
+        state = load_resume_state(resume_path, learner, map_location=learner.device)
+        t_env = int(state["t_env"])
+        learner.t_env = t_env
+        last_test_t = t_env
+        best_return = float(state["extra"].get("best_return", best_return))
+        if state.get("rng") is not None:
+            rng = state["rng"]
+        print(f"[sage] offline resumes from {resume_path} at t_env={t_env}", flush=True)
+
     while t_env < t_max:
         if test_interval > 0 and t_env - last_test_t >= test_interval:
             last_test_t = t_env
@@ -341,6 +365,18 @@ def run_sage_offline(cfg: Dict[str, Any]) -> str:
                     include_optimizer=True,
                     extra={"seed": int(cfg["seed"]), "t_env": t_env, "phase": "sage_offline"},
                     default_name=f"sage_seed{cfg['seed']}_best.pt",
+                )
+            if resume_enabled and resume_path:
+                save_resume_state(
+                    resume_path,
+                    learner,
+                    t_env=t_env,
+                    rng=rng,
+                    extra={
+                        "seed": int(cfg["seed"]),
+                        "best_return": best_return,
+                        "phase": "sage_offline",
+                    },
                 )
         batch = _sample_uniform_with_skills(dataset, replay, batch_size, rng, learner.device)
         logs = learner.train_on_batch(
@@ -528,6 +564,25 @@ def run_sage_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> 
     best_return = float("-inf")
     checkpoint_dir = resolve_path(cfg.get("checkpoint_dir"))
     learner.batch_size_run = batch_size_run
+
+    # Restart support: the online phase continues from the last saved state.
+    # The live replay buffer is not part of that state, so it refills from
+    # fresh rollouts after a restart.
+    resume_enabled = bool(cfg.get("resume", True))
+    resume_path = (
+        os.path.join(checkpoint_dir, f"sage_online_seed{cfg['seed']}_last.pt")
+        if checkpoint_dir
+        else ""
+    )
+    if resume_enabled and resume_path and os.path.isfile(resume_path):
+        state = load_resume_state(resume_path, learner, map_location=learner.device)
+        t_env = int(state["t_env"])
+        learner.t_env = t_env
+        last_test_t = t_env
+        best_return = float(state["extra"].get("best_return", best_return))
+        if state.get("rng") is not None:
+            rng = state["rng"]
+        print(f"[sage] online resumes from {resume_path} at t_env={t_env}", flush=True)
     print(
         f"[sage] online checkpoint={checkpoint} rho_min={rho_min} "
         f"signal_interval={signal_interval} uniform_replay={uniform_replay} "
@@ -561,6 +616,18 @@ def run_sage_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> 
                 include_optimizer=True,
                 extra={"seed": int(cfg["seed"]), "t_env": t_env, "phase": "sage_online_best"},
                 default_name=f"sage_online_seed{cfg['seed']}_best.pt",
+            )
+        if resume_enabled and resume_path:
+            save_resume_state(
+                resume_path,
+                learner,
+                t_env=t_env,
+                rng=rng,
+                extra={
+                    "seed": int(cfg["seed"]),
+                    "best_return": best_return,
+                    "phase": "sage_online",
+                },
             )
 
     while t_env < t_max:

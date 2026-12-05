@@ -1,0 +1,60 @@
+# Skill-free CFCQL base with NO protection, 6h_vs_8z.
+# Same base as the global arm; kl_mode none zeroes the protection term.
+system_name: SAGE-val none 6h_vs_8z seed1
+seed: 1
+wandb_project: og-marl
+phase: online
+learner_type: sage
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/sage_val_none_6h_vs_8z/seed1
+behaviour_cache_dir: checkpoints/sage_6h_vs_8z/seed1/behaviour
+checkpoint_path: checkpoints/ovmse_6h_vs_8z_3seeds_20261106/seed1/offline/ovmse_paper_seed1.pt
+log_path: checkpoints/sage_val_none_6h_vs_8z/seed1/online.jsonl
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 6h_vs_8z
+  dataset: Medium
+system:
+  learning_rate: 0.001
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+sage:
+  variant: globalkl
+  kl_mode: none
+  eval_feedback: false
+  alpha: 1.0
+  offline_fraction_start: 0.5
+  offline_fraction_end: 0.1
+  early_fraction: 0.2
+  protection_weight_start: 0.0
+  protection_weight_end: 0.0
+  late_fraction: 0.5
+  degrading_delta: -0.02
+  plateau_delta: 0.005
+transfer:
+  mode: continue
