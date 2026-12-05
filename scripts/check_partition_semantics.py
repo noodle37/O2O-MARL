@@ -254,12 +254,12 @@ def main() -> None:
     order = {row["arm"]: row["last50_holdout_mean"] for row in results}
     print("\n=== 3.3 operational check (held-out reconstruction loss, lower = more semantics) ===")
     for name in ("teammate", "obskmeans", "obs_only"):
-        print(f"arm {name}: {order[name]:.4f} (final {results[[r['arm'] for r in results].index(name)]['final_holdout']:.4f})")
+        print(f"{name}: {order[name]:.4f} (final {results[[r['arm'] for r in results].index(name)]['final_holdout']:.4f})")
     print("\n=== label / teammate-action mutual information ===")
     for name in ("teammate", "obskmeans"):
         entry = mutual_information[name]
         print(
-            f"arm {name}: MI={entry['mutual_information_nats']:.4f} nats "
+            f"{name}: MI={entry['mutual_information_nats']:.4f} nats "
             f"(-log p(a|z)={entry['neg_log_lik_given_label']:.4f}, "
             f"-log p(a)={entry['neg_log_lik_marginal']:.4f})"
         )
