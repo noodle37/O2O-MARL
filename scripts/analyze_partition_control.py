@@ -80,6 +80,7 @@ def paired(series_x: list[dict], series_y: list[dict]) -> dict:
     y = np.array([float(r["evaluation/win_rate"]) for r in series_y[:n]])
     tx = np.array([float(r["t_env"]) for r in series_x[:n]])
     ty = np.array([float(r["t_env"]) for r in series_y[:n]])
+    gap = float(np.max(np.abs(tx - ty))) if n else float("nan")
     return {
         "n": int(n),
         "x": x,
@@ -87,7 +88,7 @@ def paired(series_x: list[dict], series_y: list[dict]) -> dict:
         "t_x": tx,
         "t_y": ty,
         "d": x - y,
-        "t_env_gap": float(np.max(np.abs(tx - ty))),
+        "t_env_gap": gap,
     }
 
 
@@ -287,6 +288,8 @@ def main() -> None:
 
     pair = paired(window["teammate"], window["obskmeans"])
     test = paired_t(pair["d"])
+    if pair["n"] < 2:
+        raise SystemExit("not enough paired evaluation points inside the window")
     test["max_t_env_gap"] = pair["t_env_gap"]
     test["autocorrelation"] = acf(pair["d"])
     test["mean_teammate"] = float(pair["x"].mean())
@@ -385,8 +388,31 @@ def main() -> None:
             f"({entry['steps_needed'] / 1e6:.2f}M steps); window has {test['n']} points"
         )
 
+    curve = []
+    grid = list(range(0, 2_000_001, 100_000))
+    for target in grid:
+        left = min(window_slice(series["teammate"], target, target + 100_000), key=lambda r: abs(float(r["t_env"]) - target), default=None)
+        right = min(window_slice(series["obskmeans"], target, target + 100_000), key=lambda r: abs(float(r["t_env"]) - target), default=None)
+        if left is None or right is None:
+            continue
+        curve.append({
+            "t_env_target": target,
+            "teammate_t_env": float(left["t_env"]),
+            "teammate_win_rate": float(left["evaluation/win_rate"]),
+            "obskmeans_t_env": float(right["t_env"]),
+            "obskmeans_win_rate": float(right["evaluation/win_rate"]),
+        })
+    print("\n=== win rate curve ===")
+    for row in curve:
+        print(
+            f"~{row['t_env_target']:>9,}: teammate {row['teammate_win_rate']:.4f} "
+            f"(t={row['teammate_t_env']:.0f})  obskmeans {row['obskmeans_win_rate']:.4f} "
+            f"(t={row['obskmeans_t_env']:.0f})"
+        )
+
     payload = {
         "window": list(WINDOW),
+        "curve": curve,
         "inputs": paths,
         "eval_points": {name: len(series[name]) for name in paths},
         "window_points": {name: len(window[name]) for name in paths},
