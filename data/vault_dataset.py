@@ -16,6 +16,7 @@ from utils.paths import VAULT_DIR
 
 SMAC_EPISODE_LIMIT: Dict[str, int] = {
     "2s3z": 120,
+    "3s_vs_5z": 250,
     "3m": 60,
     "5m_vs_6m": 70,
     "6h_vs_8z": 150,
