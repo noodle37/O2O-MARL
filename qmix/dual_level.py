@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional
 
 import torch
 
-from ovmse.targets import build_td_lambda_targets
+from ovmse.targets import build_td_lambda_targets, td_step_mask_from_batch
 from qmix.core import QMIXBase
 from qmix.networks import MarlcRNN, QMixer
 
@@ -166,6 +166,7 @@ class DualLevelTransferLearner(QMIXBase):
             term = term.max(dim=2, keepdim=True)[0]
         mask = filled[:, :-1].float()
         mask[:, 1:] = mask[:, 1:] * (1.0 - term[:, :-1])
+        td_step_mask = td_step_mask_from_batch(batch, mask, term)
 
         with torch.no_grad():
             target_mac_out = self._forward_qs(batch, target=True)
@@ -186,9 +187,10 @@ class DualLevelTransferLearner(QMIXBase):
             target_max_tot,
             self.gamma,
             self.td_lambda,
+            td_mask=td_step_mask,
         ).detach()
         td_err = 0.5 * (chosen_tot[:, :-1] - td_targets) ** 2
-        loss = (td_err * mask).sum() / mask.sum().clamp(min=1.0)
+        loss = (td_err * td_step_mask).sum() / td_step_mask.sum().clamp(min=1.0)
         return loss, mask, chosen_tot
 
     # ------------------------------------------------------------------

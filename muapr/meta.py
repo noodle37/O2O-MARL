@@ -25,7 +25,7 @@ from torch.func import functional_call
 from muapr.controller import MUAPRSettings
 from muapr.history import build_mixed_batch, mixed_sizes, split_recent_episodes
 from muapr.objective import mc_team_returns, validation_objective
-from ovmse.targets import build_td_lambda_targets
+from ovmse.targets import build_td_lambda_targets, td_step_mask_from_batch
 from qmix.tensor_utils import (
     expand_batch_and_agent_dim_of_time_major_sequence,
     merge_batch_and_agent_dim_of_time_major_sequence,
@@ -195,8 +195,9 @@ class MetaGradientEngine:
             term = term.max(dim=2, keepdim=True)[0]
         mask3 = filled[:, :-1].float()
         mask3[:, 1:] = mask3[:, 1:] * (1.0 - term[:, :-1])
+        td_step_mask = td_step_mask_from_batch(batch, mask3, term)
         row = row_mask.to(mask3.device, mask3.dtype).view(-1, 1, 1)
-        td_mask = mask3 * row
+        td_mask = td_step_mask * row
 
         with torch.no_grad():
             target_mac = learner._forward_qs(batch, target=True)
@@ -215,6 +216,7 @@ class MetaGradientEngine:
             target_tot,
             self.gamma,
             self.td_lambda,
+            td_mask=td_step_mask,
         ).detach()
         td_err = 0.5 * (chosen_tot[:, :-1] - td_targets) ** 2
         td_loss = (td_err * td_mask).sum() / td_mask.sum().clamp(min=1.0)

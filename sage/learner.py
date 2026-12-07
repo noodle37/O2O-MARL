@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from ovmse.behaviour import BehaviourCloningMixin
 from ovmse.cql import CQLLossMixin
-from ovmse.targets import build_td_lambda_targets
+from ovmse.targets import build_td_lambda_targets, td_step_mask_from_batch
 from qmix.core import QMIXBase
 from qmix.networks import MarlcRNN
 from sage.contradiction import ContradictionSignal
@@ -336,6 +336,7 @@ class SAGELearner(QMIXBase, CQLLossMixin, BehaviourCloningMixin):
             term = term.max(dim=2, keepdim=True)[0]
         mask = filled[:, :-1].float()
         mask[:, 1:] = mask[:, 1:] * (1.0 - term[:, :-1])
+        td_step_mask = td_step_mask_from_batch(batch, mask, term)
 
         with torch.no_grad():
             target_mac_out = self._forward_qs(batch, target=True)
@@ -354,9 +355,10 @@ class SAGELearner(QMIXBase, CQLLossMixin, BehaviourCloningMixin):
                 target_max_tot,
                 self.gamma,
                 self.td_lambda,
+                td_mask=td_step_mask,
             ).detach()
         td_error = 0.5 * (chosen_tot[:, :-1] - td_targets) ** 2
-        td_loss = (td_error * mask).sum() / mask.sum().clamp(min=1.0)
+        td_loss = (td_error * td_step_mask).sum() / td_step_mask.sum().clamp(min=1.0)
 
         cql_w = self.cql_weight if cql_weight is None else float(cql_weight)
         cql_loss = chosen_tot.sum() * 0.0

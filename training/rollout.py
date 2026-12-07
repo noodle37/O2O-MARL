@@ -23,9 +23,7 @@ def td_terminated_flag(terminal: Dict[str, np.ndarray], info: Dict[str, Any]) ->
     return 1.0
 
 
-def collect_parallel(
-    envs, learner: QMIXBase, eps: float, *, store_next: bool = False
-) -> List[Dict[str, Any]]:
+def collect_parallel(envs, learner: QMIXBase, eps: float) -> List[Dict[str, Any]]:
     n = len(envs)
     states = [learner.new_episode_state() for _ in range(n)]
     episodes = [{"steps": [], "length": 0} for _ in range(n)]
@@ -80,7 +78,7 @@ def collect_parallel(
                     step["legals"] = np.stack([legals[a] for a in agents])
                 if "skill" in states[i]:
                     step["skill"] = int(states[i]["skill"])
-                if store_next and (all(terminal.values()) or all(trunc.values())):
+                if all(terminal.values()) or all(trunc.values()):
                     step["next_obs"] = np.stack([next_obs[a] for a in agents])
                     step["next_state"] = next_info["state"]
                     next_legals = legals_from_info(next_info, agents)
@@ -121,6 +119,12 @@ def collect_episode(env, learner: QMIXBase, eps: float) -> Dict[str, Any]:
         legals = legals_from_info(info, agents)
         if legals is not None:
             step["legals"] = np.stack([legals[a] for a in agents])
+        if all(terminal.values()) or all(trunc.values()):
+            step["next_obs"] = np.stack([next_obs[a] for a in agents])
+            step["next_state"] = next_info["state"]
+            next_legals = legals_from_info(next_info, agents)
+            if next_legals is not None:
+                step["next_legals"] = np.stack([next_legals[a] for a in agents])
         steps.append(step)
         obs, info = next_obs, next_info
         done = all(terminal.values()) or all(trunc.values())
@@ -153,6 +157,7 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
     reward = torch.zeros(n, max_seq, 1, device=device)
     term = torch.zeros(n, max_seq, 1, device=device)
     filled = torch.zeros(n, max_seq, 1, device=device)
+    td_filled = torch.zeros(n, max_seq, 1, device=device)
     has_explored = "explored" in episodes[0]["steps"][0]
     explored = torch.zeros(n, max_seq, 1, device=device) if has_explored else None
     has_skill = "skill" in episodes[0]["steps"][0]
@@ -173,6 +178,13 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
     )
     for i, ep in enumerate(episodes):
         length = len(ep["steps"])
+        if length >= max_seq:
+            # A trajectory of length L needs L + 1 positions: the step itself
+            # plus the column that holds the observation it bootstraps from.
+            raise ValueError(
+                f"episode of length {length} needs at least {length + 1} positions "
+                f"in the batch, got max_seq={max_seq}"
+            )
         for t, st in enumerate(ep["steps"]):
             obs[i, t] = torch.from_numpy(st["obs"]).float()
             if continuous:
@@ -185,6 +197,7 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
             reward[i, t, 0] = st["reward"]
             term[i, t, 0] = st["terminated"]
             filled[i, t, 0] = 1.0
+            td_filled[i, t, 0] = 1.0
             if explored is not None and "explored" in st:
                 explored[i, t, 0] = float(np.any(st["explored"]))
             if bootstrap is not None:
@@ -214,6 +227,10 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
                     avail[i, length] = avail[i, length - 1]
             term[i, length, 0] = 1.0
             filled[i, length, 0] = 0.0
+            if "next_obs" not in last and float(last["terminated"]) < 0.5:
+                # A timeout whose successor frame was never stored has nothing
+                # to bootstrap from; the step leaves the TD update only.
+                td_filled[i, length - 1, 0] = 0.0
             if skills is not None:
                 skills[i, length] = skills[i, length - 1]
             if execution_embeddings is not None:
@@ -230,6 +247,7 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
         "reward": reward,
         "terminated": term,
         "filled": filled,
+        "td_filled": td_filled,
     }
     if avail is not None:
         batch["avail_actions"] = avail

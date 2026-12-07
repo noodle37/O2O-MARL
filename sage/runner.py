@@ -635,7 +635,7 @@ def run_sage_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> 
             last_test_t = t_env
             run_evaluation("sage_online")
         epsilon = learner.linear_epsilon(t_env, eps_start, eps_min, eps_decay)
-        episodes = collect_parallel(envs, learner, epsilon, store_next=True)
+        episodes = collect_parallel(envs, learner, epsilon)
         inserted = _insert_episodes(learner, episodes, dataset.stats.max_seq_length)
         if inserted == 0:
             raise RuntimeError("Collected episodes contained no insertion transitions")

@@ -33,6 +33,11 @@ def load_episode_dataset_from_npz(
     reward = payload["reward"].astype(np.float32)
     terminated = payload["terminated"].astype(np.float32)
     filled = payload["filled"].astype(np.float32)
+    # Files written before td_filled existed keep every recorded step in the TD
+    # mask, which is the behaviour they were generated with.
+    td_filled = (
+        payload["td_filled"].astype(np.float32) if "td_filled" in payload else filled
+    )
 
     n_ep, max_seq, n_agents, obs_dim = obs.shape
     state_dim = state.shape[-1]
@@ -49,6 +54,7 @@ def load_episode_dataset_from_npz(
         reward=torch.from_numpy(reward).to(dev),
         terminated=torch.from_numpy(terminated).to(dev),
         filled=torch.from_numpy(filled).to(dev),
+        td_filled=torch.from_numpy(td_filled).to(dev),
         stats=EpisodeDatasetStats(
             n_episodes=n_ep,
             max_seq_length=max_seq,

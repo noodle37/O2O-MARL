@@ -45,7 +45,7 @@ from omegaconf import OmegaConf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ovmse.targets import build_td_lambda_targets
+from ovmse.targets import build_td_lambda_targets, td_step_mask_from_batch
 from training.factory import build_learner, load_vault_dataset, make_env
 from training.rollout import collect_parallel, stack_episodes
 from utils.checkpoint import load_qmix_checkpoint
@@ -78,6 +78,7 @@ def td_targets_and_mask(learner, batch: Dict[str, torch.Tensor]):
         term = term.max(dim=2, keepdim=True)[0]
     mask = filled[:, :-1].float()
     mask[:, 1:] = mask[:, 1:] * (1.0 - term[:, :-1])
+    td_step_mask = td_step_mask_from_batch(batch, mask, term)
 
     with torch.no_grad():
         target_mac_out = learner._forward_qs(batch, target=True)
@@ -96,8 +97,9 @@ def td_targets_and_mask(learner, batch: Dict[str, torch.Tensor]):
             target_max_tot,
             learner.gamma,
             learner.td_lambda,
+            td_mask=td_step_mask,
         )
-    return y, mask, mac_out, chosen_tot
+    return y, td_step_mask, mac_out, chosen_tot
 
 
 def offline_quantities(learner, batch: Dict[str, torch.Tensor], temp: float):

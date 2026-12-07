@@ -38,7 +38,7 @@ from sklearn.neighbors import NearestNeighbors
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ovmse.targets import build_td_lambda_targets
+from ovmse.targets import build_td_lambda_targets, td_step_mask_from_batch
 from training.evaluation import evaluate
 from training.factory import build_learner, load_vault_dataset, make_env
 from utils.checkpoint import load_qmix_checkpoint
@@ -55,6 +55,7 @@ def select_episodes(dataset, idx: torch.Tensor, device) -> Dict[str, torch.Tenso
         "reward": dataset.reward.index_select(0, idx_t).to(device),
         "terminated": dataset.terminated.index_select(0, idx_t).to(device),
         "filled": dataset.filled.index_select(0, idx_t).to(device),
+        "td_filled": dataset.td_filled.index_select(0, idx_t).to(device),
     }
 
 
@@ -115,6 +116,7 @@ def td_error_scores(learner, dataset, chunk: int = 128) -> np.ndarray:
             term = term.max(dim=2, keepdim=True)[0]
         mask = batch["filled"][:, :-1].float()
         mask[:, 1:] = mask[:, 1:] * (1.0 - term[:, :-1])
+        td_step_mask = td_step_mask_from_batch(batch, mask, term)
         targets = build_td_lambda_targets(
             batch["reward"][:, :-1],
             term,
@@ -122,9 +124,10 @@ def td_error_scores(learner, dataset, chunk: int = 128) -> np.ndarray:
             target_tot,
             learner.gamma,
             learner.td_lambda,
+            td_mask=td_step_mask,
         )
         err = 0.5 * (chosen_tot[:, :-1] - targets) ** 2
-        per_ep = (err * mask).sum(dim=(1, 2)) / mask.sum(dim=(1, 2)).clamp_min(1.0)
+        per_ep = (err * td_step_mask).sum(dim=(1, 2)) / td_step_mask.sum(dim=(1, 2)).clamp_min(1.0)
         out[start : start + len(idx)] = per_ep.cpu().numpy()
     return out
 

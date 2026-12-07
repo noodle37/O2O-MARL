@@ -14,7 +14,7 @@ from fsr.prior import ordinal_q_hinge
 from fsr.support import VisitDecay, mix_fraction, reliance_weight
 from ovmse.diagnostics import ovm_target_stats
 from ovmse.learner import PaperQMIXLearner
-from ovmse.targets import build_td_lambda_targets
+from ovmse.targets import build_td_lambda_targets, td_step_mask_from_batch
 
 
 class FSRLearner(PaperQMIXLearner):
@@ -343,6 +343,7 @@ class FSRLearner(PaperQMIXLearner):
         mask = filled[:, :-1].float()
         mask[:, 1:] = mask[:, 1:] * (1.0 - term[:, :-1])
         mask_exp = mask
+        td_step_mask = td_step_mask_from_batch(batch, mask_exp, term)
         mask_bt = mask[..., 0]
 
         with torch.no_grad():
@@ -362,11 +363,12 @@ class FSRLearner(PaperQMIXLearner):
             target_max_tot,
             self.gamma,
             self.td_lambda,
+            td_mask=td_step_mask,
         ).detach()
 
         # Pure online / standard TD. OVM never enters the target.
         td_err = 0.5 * (chosen_tot[:, :-1] - td_targets) ** 2
-        loss = (td_err * mask_exp).sum() / mask_exp.sum().clamp(min=1.0)
+        loss = (td_err * td_step_mask).sum() / td_step_mask.sum().clamp(min=1.0)
 
         hidden = self._history_hidden(batch)
         logs: Dict[str, float] = {}

@@ -42,6 +42,8 @@ class EpisodeDatasetStats:
     n_actions: int
     act_dim: int = 1
     action_continuous: bool = False
+    n_timeout_episodes: int = 0
+    n_td_dropped_steps: int = 0
 
 
 class EpisodeDataset:
@@ -57,6 +59,7 @@ class EpisodeDataset:
         terminated: torch.Tensor,
         filled: torch.Tensor,
         stats: EpisodeDatasetStats,
+        td_filled: Optional[torch.Tensor] = None,
     ):
         self.obs = obs
         self.actions = actions
@@ -65,6 +68,10 @@ class EpisodeDataset:
         self.reward = reward
         self.terminated = terminated
         self.filled = filled
+        # ``filled`` is the trajectory mask every loss term sees; ``td_filled``
+        # additionally drops the steps whose successor observation is missing
+        # from the data, and only the TD update consults it.
+        self.td_filled = filled if td_filled is None else td_filled
         self.stats = stats
         self.device = obs.device
         self.n_episodes = int(obs.shape[0])
@@ -84,6 +91,7 @@ class EpisodeDataset:
             "reward": self.reward.index_select(0, idx_t),
             "terminated": self.terminated.index_select(0, idx_t),
             "filled": self.filled.index_select(0, idx_t),
+            "td_filled": self.td_filled.index_select(0, idx_t),
         }
         if device is not None:
             target = torch.device(device)
@@ -109,6 +117,7 @@ class EpisodeDataset:
             "reward": self.reward.index_select(0, idx_t),
             "terminated": self.terminated.index_select(0, idx_t),
             "filled": self.filled.index_select(0, idx_t),
+            "td_filled": self.td_filled.index_select(0, idx_t),
         }
         if device is not None:
             target = torch.device(device)
@@ -220,6 +229,8 @@ def load_episode_dataset_from_vault(
     rew_out = np.zeros((n_ep, max_seq, 1), dtype=np.float32)
     term_out = np.zeros((n_ep, max_seq, 1), dtype=np.float32)
     fill_out = np.zeros((n_ep, max_seq, 1), dtype=np.float32)
+    td_fill_out = np.zeros((n_ep, max_seq, 1), dtype=np.float32)
+    n_timeout = 0
 
     for i, (start, end) in enumerate(slices):
         seg_len = end - start + 1
@@ -243,6 +254,14 @@ def load_episode_dataset_from_vault(
         rew_out[i, :seg_len] = team_r
         term_out[i, :seg_len] = terminals[start : end + 1].max(axis=1, keepdims=True)
         fill_out[i, :seg_len] = 1.0
+        td_fill_out[i, :seg_len] = 1.0
+        # An episode that reaches episode_limit was cut off by the time limit and
+        # the vault stores no frame after its last action, so that step has no
+        # successor to bootstrap from.  It leaves the TD update only; ``filled``
+        # keeps it for every other loss term.
+        if seg_len >= limit:
+            td_fill_out[i, seg_len - 1] = 0.0
+            n_timeout += 1
 
         boot = seg_len
         if boot < max_seq:
@@ -262,6 +281,7 @@ def load_episode_dataset_from_vault(
         reward=torch.from_numpy(rew_out).to(dev),
         terminated=torch.from_numpy(term_out).to(dev),
         filled=torch.from_numpy(fill_out).to(dev),
+        td_filled=torch.from_numpy(td_fill_out).to(dev),
         stats=EpisodeDatasetStats(
             n_episodes=n_ep,
             max_seq_length=max_seq,
@@ -273,6 +293,8 @@ def load_episode_dataset_from_vault(
             n_actions=n_actions,
             act_dim=act_dim,
             action_continuous=continuous,
+            n_timeout_episodes=n_timeout,
+            n_td_dropped_steps=n_timeout,
         ),
     )
     return dataset
@@ -285,5 +307,6 @@ def print_dataset_stats(dataset: EpisodeDataset, label: str = "") -> None:
         f"{prefix}episodes={s.n_episodes} max_seq={s.max_seq_length} "
         f"total_filled={s.total_filled_steps} median_len={s.median_episode_length:.1f} "
         f"agents={s.n_agents} obs={s.obs_dim} state={s.state_dim} actions={s.n_actions} "
-        f"act_dim={s.act_dim} continuous={s.action_continuous}"
+        f"act_dim={s.act_dim} continuous={s.action_continuous} "
+        f"timeout_episodes={s.n_timeout_episodes} td_dropped_steps={s.n_td_dropped_steps}"
     )

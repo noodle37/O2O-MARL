@@ -22,7 +22,7 @@ from typing import Dict, Optional
 
 import torch
 
-from ovmse.targets import build_td_lambda_targets
+from ovmse.targets import build_td_lambda_targets, td_step_mask_from_batch
 
 
 def _masked_mean(values: torch.Tensor, mask: torch.Tensor) -> float:
@@ -148,6 +148,7 @@ def ovm_fixed_sample_diag(
     mask = filled[:, :-1].float()
     mask[:, 1:] = mask[:, 1:] * (1.0 - term[:, :-1])
     mask_exp = mask
+    td_step_mask = td_step_mask_from_batch(batch, mask_exp, term)
 
     with torch.no_grad():
         target_mac_out = learner._forward_qs(batch, target=True)
@@ -169,6 +170,7 @@ def ovm_fixed_sample_diag(
             target_max_tot,
             learner.gamma,
             learner.td_lambda,
+            td_mask=td_step_mask,
         ).detach()
 
         lam = float(learner.get_lambda_memory(t_env))
@@ -183,7 +185,7 @@ def ovm_fixed_sample_diag(
         off_chosen = torch.gather(off_out[:, :-1], 3, actions[:, :-1].long())
         off_tot = learner.offline_mixer(off_chosen, states[:, :-1])
         stats = ovm_target_stats(
-            off_tot, td_targets, mask_exp, lam, chosen_tot=chosen_tot, prefix=prefix
+            off_tot, td_targets, td_step_mask, lam, chosen_tot=chosen_tot, prefix=prefix
         )
         # The counterfactual is reported for both arms so they stay comparable;
         # ovm_applied records whether the live run actually consumed it.

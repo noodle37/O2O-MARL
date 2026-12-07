@@ -52,6 +52,7 @@ JOBS=(
   "1|1|sage_val_uniform_3s_vs_5z|configs/sage_val_uniform_3s_vs_5z.yaml|checkpoints/sage_val_uniform_3s_vs_5z/seed1/sage_decouple_online_seed1.pt"
   "2|0|sage_val_global_se_5m_vs_6m|configs/sage_val_global_se_5m_vs_6m.yaml|checkpoints/sage_val_global_se_5m_vs_6m/seed1/sage_globalkl_online_seed1.pt"
   "2|1|sage_val_global_se_6h_vs_8z|configs/sage_val_global_se_6h_vs_8z.yaml|checkpoints/sage_val_global_se_6h_vs_8z/seed1/sage_globalkl_online_seed1.pt"
+  "gpu1-now|1|ovmse_online_se_3s_vs_5z|configs/ovmse_online_se_3s_vs_5z.yaml|checkpoints/ovmse_online_se_3s_vs_5z/seed1/ovmse_paper_online_ovmse_seed1.pt"
   # The three 3s5z_vs_3s6z arms were removed from the queue on 2026-12-07 09:20.
   # Their configs (configs/{ovmse_online,sage_val_global,sage_val_uniform}_3s5z_vs_3s6z.yaml)
   # are kept on disk.
@@ -133,6 +134,18 @@ followup() {
   run_job sage_val_global_se_5m_vs_6m 0 configs/sage_val_global_se_5m_vs_6m.yaml \
     checkpoints/sage_val_global_se_5m_vs_6m/seed1/sage_globalkl_online_seed1.pt "$LOG_DIR"
   log "followup complete"
+}
+
+# ----------------------------------------------------------------- extra arm
+# Start one job right away, detached, without waiting for anything.  Used on
+# 2026-12-07 09:52 for ovmse_online_se_3s_vs_5z (OVMSE online tuning on 3s_vs_5z
+# with system.sequential_explore true), which runs on gpu1 next to the SE
+# 6h_vs_8z arm instead of queueing behind it.
+start_now() {
+  local tag="$1" gpu="$2" config="$3" final="$4"
+  if launch_job "$tag" "$gpu" "$config" "$final" "$LOG_DIR"; then
+    log "[$tag] detached pid=$LAST_PID"
+  fi
 }
 
 # ------------------------------------------------------------------- stages
@@ -244,6 +257,7 @@ case "${1:-run}" in
   smoke) smoke ;;
   orchestrate) orchestrate ;;
   followup) shift; followup "$@" ;;
+  start_now) shift; start_now "$@" ;;
   status) status ;;
   run)
     setsid nohup bash "$0" orchestrate > "$LOG_DIR/orchestrator.out" 2>&1 &

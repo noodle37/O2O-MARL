@@ -27,6 +27,7 @@ def take_episodes(
         "reward": dataset.reward.index_select(0, indices),
         "terminated": dataset.terminated.index_select(0, indices),
         "filled": dataset.filled.index_select(0, indices),
+        "td_filled": dataset.td_filled.index_select(0, indices),
     }
     if device is not None and batch["obs"].device != device:
         batch = {key: value.to(device) for key, value in batch.items()}
