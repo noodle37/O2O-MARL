@@ -196,11 +196,22 @@ def stack_episodes(episodes, max_seq: int, device: torch.device) -> Dict[str, to
                     st["execution_embedding"], dtype=torch.float32, device=device
                 )
         if length < max_seq:
-            # Bootstrap slot: copy last obs/state, mark terminated, zero filled on pad step.
-            obs[i, length] = obs[i, length - 1]
-            state[i, length] = state[i, length - 1]
+            # Bootstrap slot: the true successor when the collector stored it,
+            # otherwise the last obs/state; mark terminated, zero filled on pad step.
+            last = ep["steps"][-1]
+            if "next_obs" in last:
+                obs[i, length] = torch.from_numpy(last["next_obs"]).float()
+            else:
+                obs[i, length] = obs[i, length - 1]
+            if "next_state" in last:
+                state[i, length] = torch.from_numpy(last["next_state"]).float()
+            else:
+                state[i, length] = state[i, length - 1]
             if avail is not None:
-                avail[i, length] = avail[i, length - 1]
+                if "next_legals" in last:
+                    avail[i, length] = torch.from_numpy(last["next_legals"]).bool()
+                else:
+                    avail[i, length] = avail[i, length - 1]
             term[i, length, 0] = 1.0
             filled[i, length, 0] = 0.0
             if skills is not None:

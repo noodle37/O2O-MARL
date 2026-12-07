@@ -100,7 +100,10 @@ def build_windows(dataset, indices, labels, device, rng, add_agent_id):
     # Per-transition labels. For arm A the labels are constant inside a
     # window, so this reproduces the discovery objective exactly; for arms B
     # and C every transition carries its own label.
-    label = labels[rows_t.unsqueeze(1), times]
+    batch_labels = labels.index_select(
+        0, torch.as_tensor(np.asarray(indices), device=device, dtype=torch.long)
+    )
+    label = batch_labels[rows_t.unsqueeze(1), times]
     return source, target_actions, label, mask
 
 

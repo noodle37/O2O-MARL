@@ -1,0 +1,61 @@
+# OVMSE online tuning on the CFCQL base, 3s5z_vs_3s6z (Medium).
+# Online only: starts from the finished 10M CFCQL offline run
+# checkpoints/cfcql_3s5z_vs_3s6z/seed1/ovmse_paper_seed1.pt and turns the OVM
+# target on (transfer.mode ovmse -> system.use_ovm true).  The 2026-12-05 arm A
+# online phase used transfer.mode full_td with 1,000,000 steps; this arm is the
+# OVMSE online tuning with the 5m_vs_6m budget (3,000,000 steps, evaluation every
+# 10,000 steps).  Batch settings follow the CFCQL reference config for this map.
+system_name: OVMSE online 3s5z_vs_3s6z seed1
+seed: 1
+wandb_project: og-marl
+phase: online
+learner_type: ovmse_paper
+t_max: 3000000
+buffer_size: 2500
+batch_size: 64
+batch_size_run: 4
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/ovmse_online_3s5z_vs_3s6z/seed1
+behaviour_cache_dir: checkpoints/cfcql_3s5z_vs_3s6z/seed1/behaviour
+checkpoint_path: checkpoints/cfcql_3s5z_vs_3s6z/seed1/ovmse_paper_seed1.pt
+log_path: checkpoints/ovmse_online_3s5z_vs_3s6z/seed1/online.jsonl
+task:
+  source: og_marl
+  env: smac_v1
+  scenario: 3s5z_vs_3s6z
+  dataset: Medium
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  lambda_memory_end: 0.1
+  lambda_anneal_steps: 200000
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+online:
+  t_max: 3000000
+  test_interval: 10000
+  use_ovm: true
+transfer:
+  mode: ovmse

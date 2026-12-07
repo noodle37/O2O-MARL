@@ -1,8 +1,14 @@
-# SAGE E-in structured exploration: mode arm, 5m_vs_6m.
-# Identical to sage_val_uniform_5m_vs_6m except the exploration keys under
-# sage.  Baseline for this arm is the 12-04 uniform run
-# (checkpoints/sage_val_uniform_5m_vs_6m/seed1/online.jsonl).
-system_name: SAGE-ein mode 5m_vs_6m seed1
+# Skill uniform grouped KL protection on the CFCQL base, 3s_vs_5z (Medium).
+# Online tuning only: the offline base is the finished 10M CFCQL/OVMSE offline
+# run checkpoints/ovmse_3s_vs_5z_medium/seed1/offline/ovmse_paper_seed1.pt.
+# Same settings as configs/sage_val_uniform_5m_vs_6m.yaml (variant decouple,
+# weight_mode uniform, uniform_replay true, eval_feedback false, eta 0.1 -> 0.01).
+# The discovery artifacts for this map do not exist yet: the online phase trains
+# the categorical discovery (5000 updates) and builds the skill labels on first
+# start, then reuses the two files below.
+# Online budget follows the 5m_vs_6m figures: 3,000,000 env steps, 32 evaluation
+# episodes every 10,000 steps.
+system_name: SAGE-val uniform 3s_vs_5z seed1
 seed: 1
 wandb_project: og-marl
 phase: online
@@ -14,17 +20,18 @@ batch_size_run: 8
 test_interval: 10000
 num_eval_episodes: 32
 save_best_checkpoint: true
-checkpoint_dir: checkpoints/sage_ein_mode_5m_vs_6m/seed1
-behaviour_cache_dir: checkpoints/sage_5m_vs_6m/seed1/behaviour
-checkpoint_path: checkpoints/dare_o2o_20261115/5m_vs_6m/offline/ovmse_paper_seed1.pt
-log_path: checkpoints/sage_ein_mode_5m_vs_6m/seed1/online.jsonl
+checkpoint_dir: checkpoints/sage_val_uniform_3s_vs_5z/seed1
+behaviour_cache_dir: checkpoints/sage_val_uniform_3s_vs_5z/seed1/behaviour
+checkpoint_path: checkpoints/ovmse_3s_vs_5z_medium/seed1/offline/ovmse_paper_seed1.pt
+log_path: checkpoints/sage_val_uniform_3s_vs_5z/seed1/online.jsonl
 task:
   source: cfcql
   env: smac_v1
-  scenario: 5m_vs_6m
+  scenario: 3s_vs_5z
   dataset: Medium
 system:
   learning_rate: 0.001
+  linear_layer_dim: 64
   recurrent_layer_dim: 64
   mixer_embed_dim: 32
   mixer_hyper_dim: 64
@@ -45,6 +52,7 @@ system:
   eps_min: 0.05
   eps_decay_steps: 100000
   device: cuda
+  data_device: cpu
 sage:
   variant: decouple
   uniform_replay: true
@@ -60,8 +68,8 @@ sage:
   usage_weight: 0.01
   lambda_local: 1.0
   temperature: 1.0
-  discovery_path: checkpoints/sage_5m_vs_6m/seed1/sage_categorical_discovery_seed1.pt
-  skill_data_path: checkpoints/sage_5m_vs_6m/seed1/sage_categorical_skill_data_seed1.pt
+  discovery_path: checkpoints/sage_val_uniform_3s_vs_5z/seed1/sage_categorical_discovery_seed1.pt
+  skill_data_path: checkpoints/sage_val_uniform_3s_vs_5z/seed1/sage_categorical_skill_data_seed1.pt
   ema_rate: 0.1
   signal_interval: 100
   rho_min: 0.01
@@ -77,9 +85,5 @@ sage:
   degrading_delta: -0.02
   plateau_delta: 0.005
   weight_mode: uniform
-  sequential_explore: true
-  explore_mode: mode
-  explore_confidence: 0.0
-  explore_control: true
 transfer:
   mode: continue

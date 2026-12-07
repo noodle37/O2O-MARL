@@ -25,7 +25,6 @@ from qmix.core import QMIXBase
 from qmix.networks import MarlcRNN, QMixer
 from sage.contradiction import ContradictionSignal
 from sage.envelope import SAGEEnvelope
-from sage.explore import MODES, ModeAwareExplorer, obs_input
 from sage.runner import (
     _envelope,
     _insert_episodes,
@@ -235,9 +234,6 @@ class DecoupledSAGELearner(_PlainBase):
     def __init__(self, *, discovery, ema_rate: float = 0.1, rho_min: float = 0.01,
                  shrinkage_count: int = 1000, envelope: Optional[SAGEEnvelope] = None,
                  weight_mode: str = "real", shuffle_seed: int = 0,
-                 explore_mode: str = "none", explore_confidence: float = 0.0,
-                 explore_reference=None, explore_reference_threshold: float = 0.0,
-                 explore_control: bool = True, explore_seed: int = 0,
                  **kwargs: Any):
         super().__init__(**kwargs)
         if weight_mode not in ("real", "uniform", "shuffle"):
@@ -261,93 +257,7 @@ class DecoupledSAGELearner(_PlainBase):
         self.envelope = envelope or SAGEEnvelope(protection_start=self.protection_weight)
         self.td_baselines_ready = False
         self.td_baseline_skills = torch.ones(self.n_skills, device=self.device)
-        if explore_mode not in MODES:
-            raise ValueError(f"Unknown SAGE explore_mode: {explore_mode}")
-        self.explore_mode = str(explore_mode)
-        self._explore_rng = np.random.default_rng(int(explore_seed))
-        self.explorer = (
-            None
-            if self.explore_mode == "none"
-            else ModeAwareExplorer(
-                discovery,
-                mode=self.explore_mode,
-                confidence=float(explore_confidence),
-                reference=explore_reference,
-                reference_threshold=float(explore_reference_threshold),
-                control=bool(explore_control),
-            )
-        )
 
-    @torch.no_grad()
-    def select_actions_eval(
-        self,
-        observations: Dict[str, np.ndarray],
-        legals: Dict[str, np.ndarray],
-        eps: float,
-        state: Optional[Dict[str, Any]] = None,
-        trace: Optional[Dict[str, Any]] = None,
-        env_state=None,
-    ) -> Dict[str, int]:
-        """Greedy joint action, then one constrained flip when one is due.
-
-        Falls back to the base policy whenever the structured path does not
-        apply: evaluation rollouts (no per-env state), eps <= 0, or the
-        teammate-freeze / trace diagnostics of the base implementation.
-        """
-        explorer = self.explorer
-        if (
-            explorer is None
-            or state is None
-            or env_state is None
-            or eps <= 0.0
-            or trace is not None
-            or getattr(self, "coop_frozen_set", frozenset())
-        ):
-            return super().select_actions_eval(
-                observations, legals, eps, state, trace, env_state
-            )
-        agents = sorted(observations.keys())
-        rnn_state = state["rnn"]
-        last_actions = state["last"]
-        greedy = np.zeros(len(agents), dtype=np.int64)
-        legal_tensors = []
-        for i, agent in enumerate(agents):
-            obs_in = obs_input(
-                observations[agent],
-                last_actions.get(agent),
-                i,
-                n_actions=self.n_actions,
-                n_agents=self.n_agents,
-                add_agent_id=self.add_agent_id_to_obs,
-                device=self.device,
-            )
-            q, rnn_state[agent] = self.q_network(obs_in, rnn_state.get(agent))
-            legal = torch.from_numpy(legals[agent]).bool().to(self.device)
-            legal_tensors.append(legal)
-            greedy[i] = int(torch.argmax(q[0].masked_fill(~legal, -1e9)).item())
-        attempt = explorer.begin_step(state, env_state, eps)
-        flipped = None
-        if attempt:
-            flipped = explorer.propose(
-                state["explore"],
-                greedy_joint=greedy,
-                legals=legal_tensors,
-                observations=observations,
-                last_actions=last_actions,
-                agents=agents,
-                rng=self._explore_rng,
-            )
-        joint = greedy.copy()
-        if flipped is not None:
-            joint[flipped[0]] = flipped[1]
-        for i, agent in enumerate(agents):
-            last_actions[agent] = int(joint[i])
-        state["explored"] = [
-            flipped is not None and i == flipped[0] for i in range(len(agents))
-        ]
-        explorer.commit(state, joint)
-        explorer.record(eps, flipped is not None)
-        return {agent: int(joint[i]) for i, agent in enumerate(agents)}
 
     def _protection_loss(
         self,
@@ -698,13 +608,6 @@ def _variant_learner(
             envelope=_envelope(block),
             weight_mode=str(block.get("weight_mode", "real")),
             shuffle_seed=int(block.get("shuffle_seed", int(cfg.get("seed", 0)) + 1000)),
-            explore_mode=str(block.get("explore_mode", "none")),
-            explore_confidence=float(block.get("explore_confidence", 0.0)),
-            explore_reference_threshold=float(
-                block.get("explore_reference_threshold", 0.0)
-            ),
-            explore_control=bool(block.get("explore_control", True)),
-            explore_seed=int(cfg.get("seed", 0)) + 977,
             **common,
         )
     if variant == "teammate":
@@ -817,26 +720,10 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             },
             force=True,
         )
-    explorer = getattr(learner, "explorer", None)
-    explore_mode = getattr(learner, "explore_mode", "none")
     if variant == "decouple":
         print(
-            f"[sage-decouple] explore_mode={explore_mode} "
-            f"sequential_explore={learner.sequential_explore}",
+            f"[sage-decouple] sequential_explore={learner.sequential_explore}",
             flush=True,
-        )
-        logger.write(
-            {
-                "phase": "sage_explore_mode",
-                "t_env": 0,
-                "sage/explore_mode": explore_mode,
-                "sage/sequential_explore": bool(learner.sequential_explore),
-                "sage/explore_confidence": float(
-                    block.get("explore_confidence", 0.0)
-                ),
-                "sage/explore_control": bool(block.get("explore_control", True)),
-            },
-            force=True,
         )
     if variant == "globalkl":
         print(f"[sage-globalkl] kl_mode={learner.kl_mode}", flush=True)
@@ -941,8 +828,7 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
         if variant == "decouple" and online_updates % signal_interval == 0:
             signal_logs = learner.update_decision_weights()
         replay_mass = _replay_mass(train_batch, offline_bs) if variant == "decouple" else {}
-        explore_logs = explorer.snapshot() if explorer is not None else {}
-        row = logs | signal_logs | replay_mass | explore_logs | {
+        row = logs | signal_logs | replay_mass | {
             "t_env": t_env,
             "online_buffer": len(online_buffer),
             "online_updates": online_updates,
@@ -956,12 +842,6 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
         if online_updates % 50 == 0:
             if variant == "decouple":
                 extra = f"weight_mean={learner.skill_weights.mean().item():.4f}"
-                if explorer is not None:
-                    snap = explorer.snapshot()
-                    extra += (
-                        f" flip_rate={snap['sage/explore_accepted_rate']:.4f}"
-                        f" boost={snap['sage/explore_boost']:.3f}"
-                    )
             elif variant == "teammate":
                 extra = f"gate_mean={learner._last_gate_stats.get('sage/gate_mean', 1.0):.4f}"
             else:
