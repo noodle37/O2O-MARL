@@ -1,0 +1,107 @@
+# Global offline-KL protection with joint-action directed exploration, 3s_vs_5z.
+#
+# The protection is the same global masked-mean KL against the frozen offline
+# teacher as configs/sage_val_global_3s_vs_5z.yaml; the only difference is the
+# exploration.  Instead of the per-agent independent eps/N rule the rollout
+# explores on the joint action space:
+#
+#   * the candidate set C_t is the product of the top-k legal actions of every
+#     agent (k = 2 here), so it holds the greedy joint action and every joint
+#     action in which several agents change their action at the same time;
+#   * every candidate is scored with the centralised mixing network
+#     Q_tot(s, a) plus an uncertainty bonus U(s, a);
+#   * the team draws its joint action from a Boltzmann distribution over C_t.
+#
+# U is the absolute difference between the online Q_tot and the Q_tot of the
+# frozen offline reference on the same joint action (joint_unc_mode disagree),
+# i.e. the candidates whose joint value the online network and the reference
+# disagree about are the ones that get probed.  The candidate scores are
+# standardised before the softmax (joint_score_norm zscore) so that the
+# temperature is scale free.
+#
+# The team deviates from the greedy joint action with the same scheduled
+# epsilon as the baseline, so both arms spend the same exploration budget and
+# differ only in the structure of the deviation.  On an exploratory step the
+# greedy joint action is removed from the support (joint_exclude_greedy),
+# so the team leaves its greedy joint action with probability eps and the
+# Boltzmann distribution over the remaining candidates decides which
+# coordinated deviation is taken.
+#
+# Offline base: the best checkpoint of the finished 10M CFCQL offline run,
+#   checkpoints/cfcql_offline_3s_vs_5z/seed1/ovmse_paper_seed1_best.pt
+# which is the same starting point as the 2026-12-12 experiment 3 arms.
+#
+# Protocol: 1,000,000 env steps, 32 greedy evaluation episodes every 20,000
+# steps (the experiment 3 protocol), seed 1.
+system_name: SAGE-val global joint 3s_vs_5z seed1
+seed: 1
+wandb_project: og-marl
+phase: online
+learner_type: sage
+t_max: 1000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 20000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/sage_val_global_joint_3s_vs_5z/seed1
+behaviour_cache_dir: checkpoints/cfcql_offline_3s_vs_5z/seed1/behaviour
+checkpoint_path: checkpoints/cfcql_offline_3s_vs_5z/seed1/ovmse_paper_seed1_best.pt
+log_path: checkpoints/sage_val_global_joint_3s_vs_5z/seed1/online.jsonl
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 3s_vs_5z
+  dataset: Medium
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+sage:
+  variant: globalkl
+  kl_mode: global
+  reference_mode: teacher
+  eval_feedback: false
+  alpha: 1.0
+  offline_fraction_start: 0.5
+  offline_fraction_end: 0.1
+  early_fraction: 0.2
+  protection_weight_start: 1.0
+  protection_weight_end: 0.1
+  late_fraction: 0.5
+  degrading_delta: -0.02
+  plateau_delta: 0.005
+  explore_mode: joint
+  joint_top_k: 2
+  joint_max_candidates: 512
+  joint_candidate_mode: topk_product
+  joint_perturb_samples: 16
+  joint_temperature: 1.0
+  joint_score_norm: zscore
+  joint_unc_mode: disagree
+  joint_unc_beta: 0.5
+  joint_ref_temperature: 1.0
+  joint_exclude_greedy: true
+transfer:
+  mode: continue

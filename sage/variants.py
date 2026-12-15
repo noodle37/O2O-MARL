@@ -23,6 +23,7 @@ from ovmse.cql import CQLLossMixin
 from ovmse.targets import build_td_lambda_targets
 from qmix.core import QMIXBase
 from qmix.networks import MarlcRNN, QMixer
+from qmix.prior_mix import PriorMixStats
 from sage.contradiction import ContradictionSignal
 from sage.envelope import SAGEEnvelope
 from sage.runner import (
@@ -35,6 +36,7 @@ from sage.runner import (
     _seed,
 )
 from data.vault_dataset import EpisodeDataset, print_dataset_stats
+from qmix.joint_explore import JointExploreSettings, JointExploreStats
 from training.evaluation import evaluate
 from training.factory import load_vault_dataset, make_env, make_logger
 from training.rollout import collect_parallel, merge_offline_online, stack_episodes
@@ -70,6 +72,28 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         alpha: float = 1.0,
         protection_weight: float = 0.1,
         sequential_explore: bool = False,
+        explore_mode: str = "uniform",
+        explore_top_k: int = 0,
+        prior_mix_beta_start: float = 0.5,
+        prior_mix_beta_end: float = 0.0,
+        prior_mix_beta_decay_fraction: float = 1.0,
+        prior_mix_alpha_exp: float = 1.0,
+        prior_mix_alpha_ref: Optional[float] = None,
+        prior_mix_w_base: float = 0.3,
+        prior_mix_use_entropy: bool = False,
+        prior_mix_q_norm: str = "none",
+        prior_mix_gate_normalize: str = "none",
+        joint_top_k: int = 2,
+        joint_max_candidates: int = 512,
+        joint_candidate_mode: str = "topk_product",
+        joint_perturb_samples: int = 16,
+        joint_temperature: float = 1.0,
+        joint_score_norm: str = "zscore",
+        joint_unc_mode: str = "disagree",
+        joint_unc_beta: float = 0.5,
+        joint_ref_temperature: float = 1.0,
+        joint_exclude_greedy: bool = True,
+        joint_q_weight: float = 1.0,
         device: str = "cuda",
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
@@ -115,6 +139,63 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         self.last_target_update_episode = 0
         self.training_step_ctr = 0
         self.t_env = 0
+
+        # Prior-guided exploration.  explore_mode="uniform" keeps the original
+        # uniform-over-legal-actions epsilon rule; "prior_mix" replaces it with
+        # a mixture of the trained policy and the frozen offline reference.
+        self.explore_mode = str(explore_mode)
+        # explore_top_k = 0 keeps the uniform-over-legal-actions draw; a
+        # positive value restricts the per-agent draw to the k legal actions
+        # with the highest Q value.
+        self.explore_top_k = int(explore_top_k)
+        self.prior_mix_beta_start = float(prior_mix_beta_start)
+        self.prior_mix_beta_end = float(prior_mix_beta_end)
+        self.prior_mix_beta_decay_fraction = float(prior_mix_beta_decay_fraction)
+        self.prior_mix_alpha_exp = float(prior_mix_alpha_exp)
+        # The reference temperature defaults to the temperature the global KL
+        # protection uses, so the exploration prior and the protection term
+        # describe the same reference policy.
+        self.prior_mix_alpha_ref = float(
+            self.alpha if prior_mix_alpha_ref is None else prior_mix_alpha_ref
+        )
+        self.prior_mix_w_base = float(prior_mix_w_base)
+        self.prior_mix_use_entropy = bool(prior_mix_use_entropy)
+        self.prior_mix_q_norm = str(prior_mix_q_norm)
+        self.prior_mix_gate_normalize = str(prior_mix_gate_normalize)
+        self.prior_mix_beta_horizon = 0.0
+        self.prior_mix_stats = PriorMixStats()
+
+        # Joint-action directed exploration.  The candidate set of the joint
+        # action space, its Q_tot scores and the uncertainty bonus are
+        # configured by the sage block; the settings are read by the
+        # "joint" exploration mode of qmix/policy.py.
+        self.joint_settings = JointExploreSettings(
+            top_k=int(joint_top_k),
+            max_candidates=int(joint_max_candidates),
+            candidate_mode=str(joint_candidate_mode),
+            perturb_samples=int(joint_perturb_samples),
+            temperature=float(joint_temperature),
+            score_norm=str(joint_score_norm),
+            unc_mode=str(joint_unc_mode),
+            unc_beta=float(joint_unc_beta),
+            ref_temperature=float(joint_ref_temperature),
+            exclude_greedy=bool(joint_exclude_greedy),
+            q_weight=float(joint_q_weight),
+        )
+        self.joint_explore_stats = JointExploreStats()
+        # Statistics of the per-agent rule, so the uniform and the top-k arms
+        # record the same quantities as the joint arm.
+        self.agent_explore_stats = JointExploreStats("agent")
+
+    def describe(self) -> Dict[str, float]:
+        """Numbers the online loop writes next to every evaluation row."""
+        out = dict(self.prior_mix_stats.report())
+        out.update(self.joint_explore_stats.report())
+        out.update(self.agent_explore_stats.report())
+        pairing = getattr(self, "pairing_stats", None)
+        if pairing is not None:
+            out.update(pairing.report())
+        return out
 
     def freeze_reference(self) -> None:
         self.offline_q_network = copy.deepcopy(self.q_network).to(self.device)
@@ -406,6 +487,7 @@ class DecoupledSAGELearner(_PlainBase):
         for skill in range(self.n_skills):
             logs[f"sage/sigma_z{skill}"] = float(self.signal.sigma[skill])
             logs[f"sage/skill_weight_z{skill}"] = float(self.signal.weights[skill])
+        logs.update(super().describe())
         return logs
 
     def state_dicts(self) -> Dict[str, Any]:
@@ -498,7 +580,9 @@ class TeammateGateLearner(_PlainBase):
         return loss, stats
 
     def describe(self) -> Dict[str, float]:
-        return dict(self._last_gate_stats)
+        stats = dict(self._last_gate_stats)
+        stats.update(super().describe())
+        return stats
 
 
 class GlobalKLLearner(_PlainBase):
@@ -509,11 +593,18 @@ class GlobalKLLearner(_PlainBase):
     "none" disables it entirely.
     """
 
-    def __init__(self, *, kl_mode: str = "global", **kwargs: Any):
+    def __init__(
+        self, *, kl_mode: str = "global", reference_mode: str = "teacher", **kwargs: Any
+    ):
         super().__init__(**kwargs)
         if kl_mode not in ("global", "none"):
             raise ValueError(f"Unknown GlobalKLLearner kl_mode: {kl_mode}")
+        if reference_mode not in ("teacher", "uniform"):
+            raise ValueError(f"Unknown GlobalKLLearner reference_mode: {reference_mode}")
         self.kl_mode = kl_mode
+        # "teacher" is the frozen offline network; "uniform" spreads the
+        # reference mass evenly over the legal actions of each agent.
+        self.reference_mode = reference_mode
         self._last_protection_stats: Dict[str, float] = {}
 
     def _protection_loss(
@@ -524,18 +615,26 @@ class GlobalKLLearner(_PlainBase):
         offline_bs: int,
     ) -> tuple[torch.Tensor, Dict[str, float]]:
         zero = mac_out.sum() * 0.0
-        if self.kl_mode == "none" or offline_bs <= 0 or self.offline_q_network is None:
+        if self.kl_mode == "none" or offline_bs <= 0:
             self._last_protection_stats = {}
             return zero, {}
-        reference_out = self._reference_out(batch)
         avail = batch["avail_actions"]
         current_log = F.log_softmax(
             mac_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
         )
-        reference_log = F.log_softmax(
-            reference_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
-        )
-        reference_prob = reference_log.exp()
+        if self.reference_mode == "uniform":
+            counts = avail.sum(dim=-1, keepdim=True).clamp(min=1).float()
+            reference_prob = avail.float() / counts
+            reference_log = reference_prob.clamp_min(1e-12).log()
+        else:
+            if self.offline_q_network is None:
+                self._last_protection_stats = {}
+                return zero, {}
+            reference_out = self._reference_out(batch)
+            reference_log = F.log_softmax(
+                reference_out.masked_fill(~avail, -1e9).float() / self.alpha, dim=-1
+            )
+            reference_prob = reference_log.exp()
         kl = (reference_prob * (reference_log - current_log)).sum(dim=-1).sum(dim=-1)
         offline_rows = torch.zeros(batch["obs"].shape[0], device=self.device)
         offline_rows[:offline_bs] = 1.0
@@ -546,7 +645,9 @@ class GlobalKLLearner(_PlainBase):
         return loss, stats
 
     def describe(self) -> Dict[str, float]:
-        return dict(self._last_protection_stats)
+        stats = dict(self._last_protection_stats)
+        stats.update(super().describe())
+        return stats
 
     def state_dicts(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {}
@@ -563,6 +664,36 @@ class GlobalKLLearner(_PlainBase):
                 self.offline_q_network.load_state_dict(payload["offline_q_network"])
             if "offline_mixer" in payload:
                 self.offline_mixer.load_state_dict(payload["offline_mixer"])
+
+
+def _attach_pairing(learner, cfg: Dict[str, Any], dataset) -> None:
+    """Give the learner the frozen offline pairing rule when it explores with it."""
+    block = cfg.get("sage") or {}
+    mode = str(block.get("explore_mode", "uniform"))
+    if not mode.startswith("pairing"):
+        return
+    from qmix.policy import PairingStats
+    from scripts.pairing_rule import PairingRule
+
+    rule, info = PairingRule.from_dataset(
+        dataset,
+        split="design",
+        test_frac=float(block.get("pairing_test_frac", 0.2)),
+        k=int(block.get("pairing_k", 32)),
+        min_neighbors=int(block.get("pairing_min_neighbors", 8)),
+        min_support=int(block.get("pairing_min_support", 4)),
+        margin=int(block.get("pairing_margin", 1)),
+    )
+    pair = block.get("pairing_agents", [0, 1])
+    learner.pairing_rule = rule
+    learner.pairing_agents = (int(pair[0]), int(pair[1]))
+    learner.pairing_interval = int(block.get("pairing_interval", 10))
+    learner.pairing_stats = PairingStats()
+    print(
+        f"[sage-pairing] mode={mode} agents={learner.pairing_agents} "
+        f"interval={learner.pairing_interval} rule={info}",
+        flush=True,
+    )
 
 
 def _variant_learner(
@@ -597,10 +728,42 @@ def _variant_learner(
         alpha=float(block.get("alpha", 1.0)),
         protection_weight=float(block.get("protection_weight_start", 0.1)),
         sequential_explore=bool(block.get("sequential_explore", False)),
+        explore_mode=str(block.get("explore_mode", "uniform")),
+        explore_top_k=int(block.get("explore_top_k", 0)),
+        prior_mix_beta_start=float(block.get("prior_mix_beta_start", 0.5)),
+        prior_mix_beta_end=float(block.get("prior_mix_beta_end", 0.0)),
+        prior_mix_beta_decay_fraction=float(
+            block.get("prior_mix_beta_decay_fraction", 1.0)
+        ),
+        prior_mix_alpha_exp=float(
+            block.get("prior_mix_alpha_exp", block.get("alpha", 1.0))
+        ),
+        prior_mix_alpha_ref=(
+            float(block["prior_mix_alpha_ref"])
+            if block.get("prior_mix_alpha_ref") is not None
+            else None
+        ),
+        prior_mix_w_base=float(block.get("prior_mix_w_base", 0.3)),
+        prior_mix_use_entropy=bool(block.get("prior_mix_use_entropy", False)),
+        prior_mix_q_norm=str(block.get("prior_mix_q_norm", "none")),
+        prior_mix_gate_normalize=str(
+            block.get("prior_mix_gate_normalize", "none")
+        ),
+        joint_top_k=int(block.get("joint_top_k", 2)),
+        joint_max_candidates=int(block.get("joint_max_candidates", 512)),
+        joint_candidate_mode=str(block.get("joint_candidate_mode", "topk_product")),
+        joint_perturb_samples=int(block.get("joint_perturb_samples", 16)),
+        joint_temperature=float(block.get("joint_temperature", 1.0)),
+        joint_score_norm=str(block.get("joint_score_norm", "zscore")),
+        joint_unc_mode=str(block.get("joint_unc_mode", "disagree")),
+        joint_unc_beta=float(block.get("joint_unc_beta", 0.5)),
+        joint_ref_temperature=float(block.get("joint_ref_temperature", 1.0)),
+        joint_exclude_greedy=bool(block.get("joint_exclude_greedy", True)),
+        joint_q_weight=float(block.get("joint_q_weight", 1.0)),
         device=str(system.get("device", "cuda")),
     )
     if variant == "decouple":
-        return DecoupledSAGELearner(
+        learner = DecoupledSAGELearner(
             discovery=discovery,
             ema_rate=float(block.get("ema_rate", 0.1)),
             rho_min=float(block.get("rho_min", 0.01)),
@@ -610,17 +773,21 @@ def _variant_learner(
             shuffle_seed=int(block.get("shuffle_seed", int(cfg.get("seed", 0)) + 1000)),
             **common,
         )
-    if variant == "teammate":
-        return TeammateGateLearner(
+    elif variant == "teammate":
+        learner = TeammateGateLearner(
             gate_beta=float(block.get("gate_beta", 1.0)),
             **common,
         )
-    if variant == "globalkl":
-        return GlobalKLLearner(
+    elif variant == "globalkl":
+        learner = GlobalKLLearner(
             kl_mode=str(block.get("kl_mode", "global")),
+            reference_mode=str(block.get("reference_mode", "teacher")),
             **common,
         )
-    raise ValueError(f"Unknown SAGE variant: {variant}")
+    else:
+        raise ValueError(f"Unknown SAGE variant: {variant}")
+    _attach_pairing(learner, cfg, dataset)
+    return learner
 
 
 def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
@@ -679,6 +846,34 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
     if variant == "teammate":
         envelope.feedback = False
     constant_protection = float(block.get("protection_weight_start", 0.1))
+    if str(getattr(learner, "explore_mode", "uniform")) == "prior_mix":
+        horizon = max(
+            float(learner.prior_mix_beta_decay_fraction) * float(t_max), 1.0
+        )
+        learner.prior_mix_beta_horizon = horizon
+        print(
+            f"[sage-{variant}] prior-mix exploration: beta "
+            f"{learner.prior_mix_beta_start}->{learner.prior_mix_beta_end} over "
+            f"{horizon:.0f} steps, alpha_exp={learner.prior_mix_alpha_exp}, "
+            f"alpha_ref={learner.prior_mix_alpha_ref}, "
+            f"w_base={learner.prior_mix_w_base}",
+            flush=True,
+        )
+        logger.write(
+            {
+                "phase": "sage_explore_mode",
+                "t_env": 0,
+                "sage/explore_mode": learner.explore_mode,
+                "sage/prior_mix_beta_start": learner.prior_mix_beta_start,
+                "sage/prior_mix_beta_end": learner.prior_mix_beta_end,
+                "sage/prior_mix_beta_horizon": horizon,
+                "sage/prior_mix_alpha_exp": learner.prior_mix_alpha_exp,
+                "sage/prior_mix_alpha_ref": learner.prior_mix_alpha_ref,
+                "sage/prior_mix_w_base": learner.prior_mix_w_base,
+                "sage/prior_mix_use_entropy": float(learner.prior_mix_use_entropy),
+            },
+            force=True,
+        )
 
     if variant == "decouple":
         calibration_size = int(block.get("calibration_batch_size", 128))
@@ -732,6 +927,37 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
                 "phase": "sage_kl_mode",
                 "t_env": 0,
                 "sage/kl_mode": learner.kl_mode,
+            },
+            force=True,
+        )
+    if str(getattr(learner, "explore_mode", "uniform")) == "joint":
+        joint = learner.joint_settings
+        print(
+            f"[sage-globalkl] joint exploration: top_k={joint.top_k} "
+            f"max_candidates={joint.max_candidates} "
+            f"candidate_mode={joint.candidate_mode} "
+            f"temperature={joint.temperature} score_norm={joint.score_norm} "
+            f"unc_mode={joint.unc_mode} unc_beta={joint.unc_beta} "
+            f"ref_temperature={joint.ref_temperature} "
+            f"exclude_greedy={joint.exclude_greedy}",
+            flush=True,
+        )
+        logger.write(
+            {
+                "phase": "sage_joint_explore",
+                "t_env": 0,
+                "sage/explore_mode": "joint",
+                "sage/joint_top_k": joint.top_k,
+                "sage/joint_max_candidates": joint.max_candidates,
+                "sage/joint_candidate_mode": joint.candidate_mode,
+                "sage/joint_temperature": joint.temperature,
+                "sage/joint_score_norm": joint.score_norm,
+                "sage/joint_unc_mode": joint.unc_mode,
+                "sage/joint_unc_beta": joint.unc_beta,
+                "sage/joint_ref_temperature": joint.ref_temperature,
+                "sage/joint_exclude_greedy": float(joint.exclude_greedy),
+                "sage/joint_q_weight": joint.q_weight,
+                "sage/explore_top_k": float(learner.explore_top_k),
             },
             force=True,
         )

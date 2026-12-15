@@ -1,0 +1,74 @@
+# CFCQL offline pretraining on SMAC 5m_vs_6m, CFCQL vault "Medium" split.
+#
+# Algorithm: the repo's CFCQL implementation (learner_type: ovmse_paper) --
+# QMIX backbone with the counterfactual conservative regulariser
+# (raw_cql: false, moderate_lambda: true), no skill-discovery mechanism.
+#
+# Step budget: t_max 10,000,000 = the SMAC training-step cap fixed in the
+# CFCQL paper (arXiv:2309.12696, Appendix D.5: "the maximum number of
+# training steps for all datasets and algorithms on the SMAC environment is
+# fixed at 1e7").  In the offline phase t_env advances by the filled
+# timesteps of each sampled batch, so t_max counts dataset timesteps
+# consumed, and the budget is the same number the repo's other CFCQL
+# offline configs use.
+#
+# Data: vaults/cfcql/smac_v1/5m_vs_6m.vlt/Medium (5000 trajectories,
+# 135,257 transitions). Episode limit 70 (data/vault_dataset.py).
+system_name: "CFCQL offline 5m_vs_6m Medium seed1"
+seed: 1
+wandb_project: og-marl
+phase: offline
+learner_type: ovmse_paper
+t_max: 10000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+resume: true
+checkpoint_dir: checkpoints/cfcql_offline_5m_vs_6m/seed1
+behaviour_cache_dir: checkpoints/cfcql_offline_5m_vs_6m/seed1/behaviour
+checkpoint_path: checkpoints/cfcql_offline_5m_vs_6m/seed1/ovmse_paper_seed1_best.pt
+log_path: checkpoints/cfcql_offline_5m_vs_6m/seed1/offline.jsonl
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  softmax_temp: 0.5
+  num_ood_actions: 100
+  max_behaviour_filled_steps: 500000
+  online_cql_weight: 0.0
+  mixing_ratio: 0.1
+  lambda_memory_end: 0.1
+  lambda_anneal_steps: 200000
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 3000000
+  use_ovm: true
+
+transfer:
+  mode: ovmse
