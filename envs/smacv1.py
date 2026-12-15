@@ -30,12 +30,7 @@ class SMACv1(BaseEnvironment):
         map_name: str,
         seed: Optional[int] = None,
     ):
-        # continuing_episode only makes SMAC report info["episode_limit"] on the
-        # step that reaches the time limit; without it a timeout looks like a true
-        # termination to td_terminated_flag and the last step loses its bootstrap.
-        self._environment = StarCraft2Env(
-            map_name=map_name, seed=seed, continuing_episode=True
-        )
+        self._environment = StarCraft2Env(map_name=map_name, seed=seed)
 
         self.agents = [f"agent_{n}" for n in range(self._environment.n_agents)]
         self.num_agents = len(self.agents)

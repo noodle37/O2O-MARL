@@ -13,7 +13,7 @@ from ovmse.behaviour import BehaviourCloningMixin
 from ovmse.cql import CQLLossMixin
 from ovmse.diagnostics import ovm_target_stats
 from ovmse.ovm import OVMMixin, normalize_gate_mode
-from ovmse.targets import build_td_lambda_targets, td_step_mask_from_batch
+from ovmse.targets import build_td_lambda_targets
 from qmix.core import QMIXBase
 from qmix.networks import MarlcRNN, QMixer
 from sapr.regularizer import SAPRPriorMixin
@@ -186,17 +186,14 @@ class PaperQMIXLearner(
         mask = filled[:, :-1].float()
         mask[:, 1:] = mask[:, 1:] * (1.0 - term[:, :-1])
         mask_exp = mask
-        # Steps whose successor observation is missing from the data leave the
-        # TD update here; every other term keeps the full trajectory mask.
-        td_step_mask = td_step_mask_from_batch(batch, mask_exp, term)
         # MU-APR composes each batch from offline reference rows and online rows;
         # only the online tail may contribute to the TD objective, while the KL
         # term still sees the full mixed history.
         if td_row_mask is not None:
             td_rows = td_row_mask.to(mask.device, mask.dtype).view(-1, 1, 1)
-            td_mask = td_step_mask * td_rows
+            td_mask = mask_exp * td_rows
         else:
-            td_mask = td_step_mask
+            td_mask = mask_exp
 
         with torch.no_grad():
             target_mac_out = self._forward_qs(batch, target=True)
@@ -218,7 +215,6 @@ class PaperQMIXLearner(
             target_max_tot,
             self.gamma,
             self.td_lambda,
-            td_mask=td_step_mask,
         ).detach()
 
         lam = self.get_lambda_memory(t_env)
@@ -263,7 +259,7 @@ class PaperQMIXLearner(
                 ovm_stats = ovm_target_stats(
                     off_tot,
                     td_targets,
-                    td_step_mask,
+                    mask_exp,
                     lam_eff,
                     chosen_tot=chosen_tot,
                     prefix="train_ovm/",
@@ -276,7 +272,7 @@ class PaperQMIXLearner(
                 ovm_stats = ovm_target_stats(
                     off_tot,
                     td_targets,
-                    td_step_mask,
+                    mask_exp,
                     lam,
                     chosen_tot=chosen_tot,
                     prefix="train_ovm/",

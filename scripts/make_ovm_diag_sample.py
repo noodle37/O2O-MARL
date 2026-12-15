@@ -74,7 +74,6 @@ def main() -> None:
         "reward": dataset.reward.index_select(0, idx_t).clone(),
         "terminated": dataset.terminated.index_select(0, idx_t).clone(),
         "filled": dataset.filled.index_select(0, idx_t).clone(),
-        "td_filled": dataset.td_filled.index_select(0, idx_t).clone(),
     }
     meta = {
         "scenario": str(task["scenario"]),
