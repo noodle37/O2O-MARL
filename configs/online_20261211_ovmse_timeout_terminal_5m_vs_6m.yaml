@@ -1,0 +1,70 @@
+# OVMSE online tuning on 5m_vs_6m (CFCQL Medium), timeouts treated as TD terminals.
+# Identical to configs/online_20261210_ovmse_epsn_5m_vs_6m.yaml except for the timeout
+# semantics: since 2026-12-11 envs/smacv1.py no longer passes continuing_episode=True,
+# so info["episode_limit"] is absent and td_terminated_flag returns 1.0 on a timeout.
+# The last step of a timed-out episode then has target r instead of r + gamma * Q(s').
+# With every episode end flagged terminated, the 2026-12-07 lambda-return rewrite and
+# the true-successor bootstrap slot are no-ops on online data; the offline rows of the
+# mixed batch still drop the last step of timed-out vault episodes through td_filled
+# (5m_vs_6m vault: 24/5000 episodes).
+# See documentation/ovmse_timeout_td_5m_vs_6m_20261211.md.
+# Paper SE = Algorithm 2 of arXiv:2410.19450: epsilon_dec,t = epsilon_t / N, every
+# agent independently explores with probability epsilon_t / N.  In this repo that
+# is system.sequential_explore: false.
+# Online budget: 3,000,000 env steps, 32 evaluation episodes every 10,000 steps.
+system_name: online-20261211 ovmse timeout-terminal 5m_vs_6m seed1
+seed: 1
+wandb_project: og-marl
+phase: online
+learner_type: ovmse_paper
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/online_20261211_ovmse_timeout_terminal/5m_vs_6m/seed1
+behaviour_cache_dir: checkpoints/cfcql_offline_rerun_20261207/5m_vs_6m/seed1/offline/behaviour
+checkpoint_path: checkpoints/cfcql_offline_rerun_20261207/5m_vs_6m/seed1/offline/ovmse_paper_seed1.pt
+log_path: logs/online_20261211_ovmse_timeout_terminal_5m_vs_6m/online.jsonl
+eval_env_seed: 424242
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  lambda_memory_end: 0.1
+  lambda_anneal_steps: 200000
+  use_ovm: false
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  sequential_explore: false
+  device: cuda
+  data_device: cpu
+online:
+  t_max: 3000000
+  test_interval: 10000
+  use_ovm: true
+transfer:
+  mode: ovmse

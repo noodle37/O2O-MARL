@@ -26,6 +26,10 @@ from utils.paths import resolve_path
 
 
 def run_offline(cfg: Dict[str, Any]) -> str:
+    if str(cfg.get("learner_type", "")).lower() in ("jepa", "cfcql_jepa"):
+        from jepa.runner import run_jepa_offline
+
+        return run_jepa_offline(cfg)
     if str(cfg.get("learner_type", "")).lower() == "sage":
         from sage.runner import run_sage_offline
 

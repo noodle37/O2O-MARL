@@ -24,7 +24,12 @@ def td_terminated_flag(terminal: Dict[str, np.ndarray], info: Dict[str, Any]) ->
 
 
 def collect_parallel(
-    envs, learner: QMIXBase, eps: float, *, store_next: bool = False
+    envs,
+    learner: QMIXBase,
+    eps: float,
+    *,
+    instrument: bool = False,
+    store_next: bool = False,
 ) -> List[Dict[str, Any]]:
     n = len(envs)
     states = [learner.new_episode_state() for _ in range(n)]
@@ -41,6 +46,7 @@ def collect_parallel(
     try:
         while not all(done):
             actions = [None] * n
+            traces = [{} if instrument else None for _ in range(n)]
             for i in range(n):
                 if done[i]:
                     continue
@@ -51,6 +57,7 @@ def collect_parallel(
                     legals_from_info(info, agents),
                     eps,
                     states[i],
+                    trace=traces[i],
                     env_state=info.get("state"),
                 )
             results = list(pool.map(lambda i: step_one(i, actions[i]), range(n)))
@@ -70,6 +77,15 @@ def collect_parallel(
                         states[i].pop("explored", [False] * len(agents)), dtype=bool
                     ),
                 }
+                if instrument and traces[i] and "chosen_q" in traces[i]:
+                    cq = torch.tensor(
+                        traces[i]["chosen_q"], device=learner.device
+                    ).view(1, 1, len(agents), 1)
+                    st = torch.from_numpy(np.asarray(info["state"])).float().to(
+                        learner.device
+                    ).view(1, 1, -1)
+                    with torch.no_grad():
+                        step["q_tot"] = float(learner.mixer(cq, st).item())
                 execution = states[i].get("execution_embedding")
                 if execution is not None:
                     step["execution_embedding"] = execution
@@ -80,7 +96,11 @@ def collect_parallel(
                     step["legals"] = np.stack([legals[a] for a in agents])
                 if "skill" in states[i]:
                     step["skill"] = int(states[i]["skill"])
-                if store_next and (all(terminal.values()) or all(trunc.values())):
+                last = all(terminal.values()) or all(trunc.values())
+                if instrument and last:
+                    step["battle_won"] = bool(next_info.get("battle_won", False))
+                    step["episode_limit"] = bool(next_info.get("episode_limit", False))
+                if store_next and last:
                     step["next_obs"] = np.stack([next_obs[a] for a in agents])
                     step["next_state"] = next_info["state"]
                     next_legals = legals_from_info(next_info, agents)

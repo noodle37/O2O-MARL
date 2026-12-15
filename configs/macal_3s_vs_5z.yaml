@@ -1,0 +1,65 @@
+# MaCal-QL on 3s_vs_5z, CFCQL Medium. Offline pretraining (10M steps) followed by
+# online fine-tuning (3M environment steps).
+#
+# Recipe copied from configs/macal_5m_vs_6m_medium.yaml: one config for both
+# phases, so offline and online share every hyperparameter; the online phase
+# continues from THIS run's own offline weights (transfer.mode: none keeps the
+# Q heads untouched).  Only the map and the output directories differ, plus
+# one protocol number: configs/macal_5m_vs_6m_medium.yaml evaluates the online
+# phase every 100,000 steps; here it is every 10,000 steps with 32 episodes,
+# the cadence the OVMSE / SAGE / MaROAD / MaPEX arms on this map use, so the
+# online curves are comparable point by point.
+#
+# Spec: k=10 candidates, dual alpha with target action gap 0.8 (SMAC sparse
+# reward), gamma of mc_return matches training gamma.
+system_name: "MaCal-QL 3s_vs_5z Medium"
+learner_type: macal_ql
+seed: 1
+wandb_project: og-marl
+phase: offline
+t_max: 10000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/baselines_3s_vs_5z_20261209/macal/seed1/offline
+checkpoint_path: checkpoints/baselines_3s_vs_5z_20261209/macal/seed1/offline/macal_ql_seed1_best.pt
+log_path: checkpoints/baselines_3s_vs_5z_20261209/macal/seed1/offline/offline.jsonl
+eval_env_seed: 424242
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 3s_vs_5z
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  grad_norm_clip: 10.0
+  target_update_interval: 200
+  add_agent_id_to_obs: true
+  num_ood_actions: 10
+  cql_weight: 1.0
+  dual_alpha: true
+  target_action_gap: 0.8
+  alpha_lr: 0.0001
+  alpha_init: 1.0
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  mixing_ratio: 0.1
+  device: cuda
+  data_device: cpu
+
+online:
+  t_max: 3000000
+  test_interval: 10000
+
+transfer:
+  mode: none

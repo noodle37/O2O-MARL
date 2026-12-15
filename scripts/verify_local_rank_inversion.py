@@ -510,7 +510,12 @@ def main() -> None:
         f"offline_transitions={sum(counts.values())}",
         flush=True,
     )
-    learner = build_learner(cfg, dataset)
+    if str(cfg.get("learner_type", "")).lower() == "sage":
+        from sage.variants import _variant_learner
+        variant = str((cfg.get("sage") or {}).get("variant", "globalkl"))
+        learner = _variant_learner(cfg, dataset, variant, None)
+    else:
+        learner = build_learner(cfg, dataset)
     del dataset
     load_qmix_checkpoint(ckpt, learner, load_optimizer=False)
     learner.q_network.eval()

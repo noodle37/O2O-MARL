@@ -282,6 +282,11 @@ def _mean_stats(rows: List[Dict[str, float]]) -> Dict[str, float]:
 
 
 def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
+    if str(cfg.get("learner_type", "")).lower() in ("jepa", "cfcql_jepa"):
+        from jepa.runner import run_jepa_online
+
+        run_jepa_online(cfg, offline_ckpt=offline_ckpt)
+        return
     if str(cfg.get("learner_type", "")).lower() == "sage":
         variant = str((cfg.get("sage") or {}).get("variant", "base")).lower()
         if variant in ("decouple", "teammate", "globalkl"):

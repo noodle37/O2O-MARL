@@ -266,8 +266,13 @@ class _PlainBase(QMIXBase, CQLLossMixin):
                 self.gamma,
                 self.td_lambda,
             ).detach()
-        td_error = 0.5 * (chosen_tot[:, :-1] - td_targets) ** 2
+        signed_td = chosen_tot[:, :-1] - td_targets
+        td_error = 0.5 * signed_td ** 2
         td_loss = (td_error * mask).sum() / mask.sum().clamp(min=1.0)
+        td_stats = {}
+        if getattr(self, "instrument_td", False):
+            from sage.se_probe import td_error_stats
+            td_stats = td_error_stats(signed_td.detach(), mask, offline_bs)
 
         cql_w = self.cql_weight if cql_weight is None else float(cql_weight)
         cql_loss = chosen_tot.sum() * 0.0
@@ -306,6 +311,7 @@ class _PlainBase(QMIXBase, CQLLossMixin):
             "grad_norm": float(grad_norm.detach().item()),
             "mean_chosen_q_values": float(chosen_tot.detach().mean().item()),
             **protection_stats,
+            **td_stats,
         }
 
 
@@ -823,6 +829,45 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
     eval_env = make_env(cfg, seed=eval_env_seed) if eval_env_seed > 0 else envs[0]
     rng = np.random.default_rng(int(cfg["seed"]) + 1)
     online_buffer = deque(maxlen=int(cfg.get("buffer_size", 5000)))
+    instrument = bool(block.get("instrument", False))
+    learner.instrument_td = instrument
+    harvest = None
+    accumulator = None
+    episode_score = None
+    if instrument:
+        from sage.se_probe import WindowAccumulator, episode_score as _episode_score
+        episode_score = _episode_score
+        accumulator = WindowAccumulator(
+            low_return_threshold=float(block.get("low_return_threshold", 10.0))
+        )
+        harvest_path = block.get("harvest_path")
+        if harvest_path:
+            from sage.se_probe import HarvestWriter
+            harvest = HarvestWriter(
+                str(resolve_path(harvest_path)), learner.gamma,
+                reservoir_size=int(block.get("harvest_reservoir", 2000)),
+                snapshot_every=int(block.get("harvest_snapshot_every", 500000)),
+                seed=int(cfg["seed"]),
+            )
+    inject_pool = None
+    inject_fraction = 0.0
+    inject_cfg = block.get("inject") or {}
+    if inject_cfg.get("path"):
+        from sage.se_probe import InjectionPool
+        inject_pool = InjectionPool(
+            str(resolve_path(inject_cfg["path"])),
+            str(inject_cfg.get("mode", "corrective")),
+            seed=int(inject_cfg.get("seed", 0)),
+        )
+        max_seq = dataset.stats.max_seq_length
+        inject_pool.episodes = [e for e in inject_pool.episodes if len(e["steps"]) < max_seq]
+        inject_fraction = float(inject_cfg.get("fraction", 0.25))
+        print(
+            f"[sage-{variant}] inject mode={inject_pool.mode} pool={len(inject_pool)} "
+            f"fraction={inject_fraction}", flush=True,
+        )
+    ckpt_every = int(block.get("ckpt_every", 0) or 0)
+    last_ckpt_t = 0
     t_max = int(cfg["t_max"])
     # Optional early stop that only bounds the training loop. It is never passed
     # to the envelope, so the offline-fraction and protection-weight schedules
@@ -1001,7 +1046,11 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             run_evaluation(f"sage_{variant}_online")
         epsilon = learner.linear_epsilon(t_env, eps_start, eps_min, eps_decay)
         episodes = collect_parallel(
-            envs, learner, epsilon, store_next=(variant == "decouple")
+            envs,
+            learner,
+            epsilon,
+            instrument=instrument,
+            store_next=(variant == "decouple"),
         )
         if variant == "decouple":
             inserted = _insert_episodes(learner, episodes, dataset.stats.max_seq_length)
@@ -1012,6 +1061,12 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             if not count_updates:
                 t_env += int(episode["length"])
             learner.t_env = t_env
+        if instrument:
+            for episode in episodes:
+                score = episode_score(episode, learner.gamma)
+                accumulator.add_episode(score)
+                if harvest is not None:
+                    harvest.add(episode, t_env)
         if len(online_buffer) < batch_size:
             continue
         fraction = envelope.offline_fraction(t_env, t_max)
@@ -1019,8 +1074,15 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
         offline_bs = min(max(offline_bs, 0), batch_size - 1)
         online_bs = batch_size - offline_bs
         picked = rng.choice(len(online_buffer), size=online_bs, replace=False)
+        online_episodes = [online_buffer[int(index)] for index in picked]
+        if inject_pool is not None and inject_fraction > 0 and len(inject_pool) > 0:
+            inject_bs = min(int(round(online_bs * inject_fraction)), online_bs)
+            if inject_bs > 0:
+                online_episodes = (
+                    online_episodes[: online_bs - inject_bs] + inject_pool.draw(inject_bs)
+                )
         online_batch = stack_episodes(
-            [online_buffer[int(index)] for index in picked],
+            online_episodes,
             dataset.stats.max_seq_length,
             learner.device,
         )
@@ -1050,6 +1112,8 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
         if count_updates:
             t_env += 1
             learner.t_env = t_env
+        if instrument:
+            accumulator.add_td(logs)
         signal_logs = {}
         if variant == "decouple" and online_updates % signal_interval == 0:
             signal_logs = learner.update_decision_weights()
@@ -1064,7 +1128,19 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             "transfer/mode": f"sage_{variant}",
         }
         force_log = bool(signal_logs) or online_updates % 50 == 0
+        if instrument and force_log:
+            row = row | accumulator.summary()
+            accumulator.reset()
         logger.write(row, force=force_log)
+        if ckpt_every > 0 and checkpoint_dir and t_env - last_ckpt_t >= ckpt_every:
+            last_ckpt_t = t_env
+            save_qmix_checkpoint(
+                checkpoint_dir,
+                learner,
+                include_optimizer=True,
+                extra={"seed": int(cfg["seed"]), "t_env": t_env, "phase": f"sage_{variant}_online"},
+                default_name=f"sage_{variant}_online_seed{cfg['seed']}_t{t_env}.pt",
+            )
         if online_updates % 50 == 0:
             if variant == "decouple":
                 extra = f"weight_mean={learner.skill_weights.mean().item():.4f}"
@@ -1091,6 +1167,9 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             },
             default_name=f"sage_{variant}_online_seed{cfg['seed']}.pt",
         )
+    if harvest is not None:
+        path = harvest.save()
+        print(f"[sage-{variant}] harvest saved: {path} ({harvest.seen} episodes seen)", flush=True)
     print(
         f"[sage-{variant}] online complete t_env={t_env} best_return={best_return}",
         flush=True,

@@ -1,0 +1,89 @@
+# CFCQL + QMIX + Global Forward KL + Adaptive Team-level JEPA (V1.1).
+# 5m_vs_6m, CFCQL Medium, online budget 3,000,000 env steps.
+# QMIX student + frozen KL teacher load ovmse_paper_seed1.pt;
+# Adaptive JEPA loads the pretrained Theta_J^0 from jepa_offline_seed1.pt.
+system_name: "JEPA GlobalKL 5m_vs_6m online 3M seed1"
+seed: 1
+wandb_project: og-marl
+phase: online
+learner_type: jepa
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+resume: true
+checkpoint_dir: checkpoints/jepa_5m_vs_6m/seed1/online
+checkpoint_path: checkpoints/jepa_5m_vs_6m/seed1/offline/ovmse_paper_seed1.pt
+log_path: logs/jepa_5m_vs_6m/online.jsonl
+eval_env_seed: 424242
+
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+  sequential_explore: false
+
+jepa:
+  checkpoint_path: checkpoints/jepa_5m_vs_6m/seed1/offline/jepa_offline_seed1.pt
+  kl_temperature: 1.0
+  eta_start: 1.0
+  eta_end: 0.1
+  eta_anneal_steps: 0
+  offline_fraction_start: 0.5
+  offline_fraction_end: 0.1
+  early_fraction: 0.2
+  batch_size: 64
+  offline_fraction: 0.5
+  learning_rate: 0.001
+  lambda_j: 1.0
+  beta: 1.0
+  value_detach_state: true
+  latent_dim: 64
+  encoder_hidden_dim: 128
+  action_embed_dim: 16
+  action_hidden_dim: 128
+  predictor_hidden_dim: 128
+  value_hidden_dim: 128
+  tau_ema: 0.995
+
+planner:
+  enabled: true
+  alpha: 0.3
+  top_k: 3
+  beam_width: 8
+  n_diverse: 8
+  normalize: true
+  eval_episodes: 16
+  eval_every: 10
+
+transfer:
+  mode: continue
