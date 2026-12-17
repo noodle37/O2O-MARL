@@ -17,6 +17,7 @@ from qmix.joint_explore import (
     exclude_greedy_action,
     joint_scores,
     matched_count_sample,
+    state_independent_count_sample,
 )
 from qmix.prior_mix import (
     masked_softmax,
@@ -265,7 +266,15 @@ class EvalPolicyMixin:
             rnn_state = state["rnn"]
             last_actions = state["last"]
             offline_rnn_state = state.get("offline_rnn")
-        epsilon_dec = 0.0 if eps <= 0.0 else eps / self.n_agents
+        # Default: decentralized ε/N (each agent explores with probability ε/N).
+        # With independent_eps (the "no SE" ablation), each agent independently
+        # explores with probability ε, without dividing by the number of agents.
+        if eps <= 0.0:
+            epsilon_dec = 0.0
+        elif bool(getattr(self, "independent_eps", False)):
+            epsilon_dec = eps
+        else:
+            epsilon_dec = eps / self.n_agents
         # Sequential exploration (OVMSE paper style): at each step exactly one
         # agent explores with the scheduled epsilon, all others act greedily.
         # With eps <= 0 this degenerates to the plain greedy policy.
@@ -651,6 +660,11 @@ class EvalPolicyMixin:
             raise RuntimeError(
                 "joint exploration cannot be combined with sequential_explore"
             )
+        if settings.state_independent_count and not settings.exclude_greedy:
+            raise RuntimeError(
+                "state-independent count exploration requires "
+                "joint_exclude_greedy=true"
+            )
         stats = getattr(self, "joint_explore_stats", None)
         if state is None:
             rnn_state = self.eval_rnn
@@ -775,11 +789,23 @@ class EvalPolicyMixin:
                 # joint action, so the greedy candidate is removed from the
                 # support of the exploratory distribution.
                 scores = exclude_greedy_action(scores, greedy_index)
-            index, probs = boltzmann_sample(scores, settings.temperature)
-            if settings.random_within_count:
+            if settings.state_independent_count:
+                # The number of changed agents is drawn from a fixed
+                # time-window distribution that does not use the state or the
+                # candidate scores; the concrete joint action is then uniform
+                # among the non-greedy candidates with that count.
+                count_probs = settings.count_probs(
+                    int(getattr(self, "t_env", 0))
+                )
+                index, probs = state_independent_count_sample(
+                    cand_actions, greedy_actions, count_probs
+                )
+            elif settings.random_within_count:
                 index, probs = matched_count_sample(
                     scores, cand_actions, greedy_actions, settings.temperature
                 )
+            else:
+                index, probs = boltzmann_sample(scores, settings.temperature)
             chosen = cand_actions[index]
             actions = {agent: int(chosen[i]) for i, agent in enumerate(agents)}
             n_changed = int((chosen != greedy_actions).sum().item())

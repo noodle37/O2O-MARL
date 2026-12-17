@@ -40,6 +40,61 @@ import torch
 NEG_INF = -1e9
 
 
+def normalize_count_schedule(
+    raw: Any,
+) -> Tuple[Tuple[int, Tuple[float, ...]], ...]:
+    """Parse and validate a fixed schedule of changed-agent-count draws.
+
+    raw may be a list of [start_t_env, [p_k=1, ...]] pairs, a list of mappings
+    with start/probs keys, a mapping {start: [p_k=1, ...]}, or a JSON string
+    of one of those.  The probabilities of every window are normalised to sum
+    to one; the first window must start at t_env = 0.
+    """
+    if raw is None or raw == () or raw == []:
+        return ()
+    if isinstance(raw, str):
+        import json
+
+        raw = json.loads(raw)
+    entries: List[Tuple[int, Tuple[float, ...]]] = []
+    if isinstance(raw, dict):
+        if "probs" in raw or "distribution" in raw:
+            raw = [raw]
+        else:
+            raw = [[int(key), value] for key, value in raw.items()]
+    for entry in raw:
+        if isinstance(entry, dict):
+            start = int(entry.get("start", entry.get("t_env", 0)))
+            probs_raw = entry.get(
+                "probs", entry.get("distribution", entry.get("q"))
+            )
+        else:
+            if len(entry) != 2:
+                raise ValueError(
+                    "each joint_count_schedule entry must be [start, probs]"
+                )
+            start = int(entry[0])
+            probs_raw = entry[1]
+        if probs_raw is None:
+            raise ValueError(f"missing probs at schedule start={start}")
+        probs = tuple(float(p) for p in probs_raw)
+        if not probs:
+            raise ValueError("joint_count_schedule probs must be non-empty")
+        if any(p < 0.0 for p in probs):
+            raise ValueError("joint_count_schedule probs must be non-negative")
+        total = sum(probs)
+        if total <= 0.0:
+            raise ValueError("joint_count_schedule probs must have positive sum")
+        entries.append((start, tuple(p / total for p in probs)))
+    entries.sort(key=lambda item: item[0])
+    starts = [item[0] for item in entries]
+    if len(set(starts)) != len(starts):
+        raise ValueError("joint_count_schedule has duplicate start steps")
+    if entries[0][0] != 0:
+        raise ValueError("joint_count_schedule must start at t_env=0")
+    return tuple(entries)
+
+
 @dataclass(frozen=True)
 class JointExploreSettings:
     """Parameters of the joint-action exploration.
@@ -81,6 +136,17 @@ class JointExploreSettings:
                       drawn from the group probabilities, and the executed
                       joint action is then drawn uniformly among candidates
                       that change exactly k agents.
+    state_independent_count
+                      when true, k is drawn from the fixed time-window
+                      distribution count_schedule[t], which does not depend
+                      on the current state or the candidate scores; the
+                      executed joint action is then drawn uniformly among
+                      candidates that change exactly k agents.  Mutually
+                      exclusive with random_within_count and requires
+                      exclude_greedy.
+    count_schedule    tuple of (start_t_env, probs); probs[k-1] is the
+                      probability of changing k agents in that window.  The
+                      probabilities are normalised to sum to one.
     """
 
     top_k: int = 2
@@ -95,6 +161,8 @@ class JointExploreSettings:
     exclude_greedy: bool = True
     q_weight: float = 1.0
     random_within_count: bool = False
+    state_independent_count: bool = False
+    count_schedule: Tuple[Tuple[int, Tuple[float, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if self.top_k < 1:
@@ -117,6 +185,18 @@ class JointExploreSettings:
             )
         if self.q_weight < 0.0:
             raise ValueError(f"joint_q_weight must be >= 0, got {self.q_weight}")
+        if self.state_independent_count and self.random_within_count:
+            raise ValueError(
+                "joint_state_independent_count and joint_random_within_count "
+                "are mutually exclusive"
+            )
+        schedule = normalize_count_schedule(self.count_schedule)
+        object.__setattr__(self, "count_schedule", schedule)
+        if self.state_independent_count and not schedule:
+            raise ValueError(
+                "joint_state_independent_count needs a non-empty "
+                "joint_count_schedule"
+            )
 
     @classmethod
     def from_config(cls, block: Optional[Dict[str, Any]]) -> "JointExploreSettings":
@@ -135,7 +215,25 @@ class JointExploreSettings:
             exclude_greedy=bool(block.get("joint_exclude_greedy", True)),
             q_weight=float(block.get("joint_q_weight", 1.0)),
             random_within_count=bool(block.get("joint_random_within_count", False)),
+            state_independent_count=bool(
+                block.get("joint_state_independent_count", False)
+            ),
+            count_schedule=normalize_count_schedule(
+                block.get("joint_count_schedule")
+            ),
         )
+
+    def count_probs(self, t_env: int) -> Tuple[float, ...]:
+        """Fixed distribution of the changed-agent count at step t_env."""
+        if not self.count_schedule:
+            raise RuntimeError("no joint_count_schedule configured")
+        probs = self.count_schedule[0][1]
+        for start, entry in self.count_schedule:
+            if int(t_env) >= int(start):
+                probs = entry
+            else:
+                break
+        return probs
 
 
 class JointExploreStats:
@@ -325,6 +423,69 @@ def matched_count_sample(
         pick = int(torch.randint(members.numel(), (1,), device=probs.device).item())
         index = int(members[pick].item())
     final_probs = torch.zeros_like(probs)
+    for value in torch.unique(counts):
+        mask = counts == value
+        size = int(mask.sum().item())
+        if size > 0:
+            final_probs[mask] = group[int(value.item())] / float(size)
+    return index, final_probs
+
+
+def state_independent_count_sample(
+    cand_actions: torch.Tensor,
+    greedy_actions: torch.Tensor,
+    count_probs: Tuple[float, ...],
+) -> Tuple[int, torch.Tensor]:
+    """Draw k from a fixed state-independent distribution then uniform in k.
+
+    count_probs[k-1] is the probability that exactly k agents change their
+    action.  The group probabilities do not use the state, the candidate
+    scores or the greedy action; the concrete agents and actions are then
+    drawn uniformly among the candidates that change exactly k agents.  This
+    is the same within-count draw as matched_count_sample, only the group
+    probabilities are fixed instead of being derived from the Boltzmann
+    scores.
+    """
+    if cand_actions.numel() == 0:
+        raise ValueError("state_independent_count_sample needs candidates")
+    device = cand_actions.device
+    counts = (cand_actions != greedy_actions.unsqueeze(0)).sum(dim=1)
+    n_agents = int(cand_actions.shape[1])
+    if len(count_probs) < n_agents:
+        raise ValueError(
+            f"joint_count_schedule has {len(count_probs)} entries, "
+            f"need at least n_agents={n_agents}"
+        )
+    group = torch.zeros(n_agents + 1, dtype=torch.float32, device=device)
+    for k in range(1, n_agents + 1):
+        p = float(count_probs[k - 1])
+        if p > 0.0 and bool((counts == k).any().item()):
+            group[k] = p
+    total = group.sum()
+    if float(total.item()) <= 0.0:
+        # If the scheduled counts are absent from this candidate set, fall
+        # back to an equal weight over the counts that are available.
+        for k in range(1, n_agents + 1):
+            if bool((counts == k).any().item()):
+                group[k] = 1.0
+        total = group.sum()
+    if float(total.item()) <= 0.0:
+        # Degenerate candidate set whose only row is the greedy action.
+        index = 0
+        final_probs = torch.full(
+            (cand_actions.shape[0],), 1.0 / float(cand_actions.shape[0]), device=device
+        )
+        return index, final_probs
+    group = group / total
+    k = int(torch.multinomial(group, 1).item())
+    members = torch.nonzero(counts == k, as_tuple=False).squeeze(-1)
+    if int(members.numel()) == 0:
+        index = int(torch.argmax(group).item())
+        index = int(torch.nonzero(counts == index, as_tuple=False)[0].item())
+    else:
+        pick = int(torch.randint(members.numel(), (1,), device=device).item())
+        index = int(members[pick].item())
+    final_probs = torch.zeros(cand_actions.shape[0], dtype=torch.float32, device=device)
     for value in torch.unique(counts):
         mask = counts == value
         size = int(mask.sum().item())

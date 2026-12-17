@@ -309,6 +309,11 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
     print_dataset_stats(offline_data, label="online_offline_vault")
     learner = build_learner(cfg, offline_data)
     learner.sequential_explore = bool(cfg["system"].get("sequential_explore", False))
+    learner.independent_eps = bool(cfg["system"].get("independent_eps", False))
+    if learner.sequential_explore and learner.independent_eps:
+        raise ValueError(
+            "system.sequential_explore and system.independent_eps are mutually exclusive"
+        )
     # A conservative term in the online phase needs the CFCQL behaviour prior.  The
     # offline phase trains and caches it, so load the cache here instead of letting
     # the loss run against an untrained network.
@@ -572,6 +577,7 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
         f"online learner={type(learner).__name__} transfer_mode={mode} "
         f"use_ovm={use_ovm} mixing_ratio={float(cfg['system'].get('mixing_ratio', 0.0))} "
         f"seq_explore={bool(getattr(learner, 'sequential_explore', False))} "
+        f"indep_eps={bool(getattr(learner, 'independent_eps', False))} "
         f"shift={shift} offline_ckpt={ckpt} fork_at={fork_at} branch={branch} "
         f"resume_fork={resume_fork} "
         f"road={'on' if road is not None else 'off'} "

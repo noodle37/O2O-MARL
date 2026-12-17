@@ -96,6 +96,8 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         joint_exclude_greedy: bool = True,
         joint_q_weight: float = 1.0,
         joint_random_within_count: bool = False,
+        joint_state_independent_count: bool = False,
+        joint_count_schedule: Optional[Any] = None,
         device: str = "cuda",
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
@@ -187,6 +189,8 @@ class _PlainBase(QMIXBase, CQLLossMixin):
             exclude_greedy=bool(joint_exclude_greedy),
             q_weight=float(joint_q_weight),
             random_within_count=bool(joint_random_within_count),
+            state_independent_count=bool(joint_state_independent_count),
+            count_schedule=joint_count_schedule,
         )
         self.joint_explore_stats = JointExploreStats()
         # Statistics of the per-agent rule, so the uniform and the top-k arms
@@ -776,6 +780,10 @@ def _variant_learner(
         joint_random_within_count=bool(
             block.get("joint_random_within_count", False)
         ),
+        joint_state_independent_count=bool(
+            block.get("joint_state_independent_count", False)
+        ),
+        joint_count_schedule=block.get("joint_count_schedule"),
         device=str(system.get("device", "cuda")),
     )
     if variant == "decouple":
@@ -995,9 +1003,21 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             f"unc_mode={joint.unc_mode} unc_beta={joint.unc_beta} "
             f"ref_temperature={joint.ref_temperature} "
             f"exclude_greedy={joint.exclude_greedy} "
-            f"random_within_count={joint.random_within_count}",
+            f"random_within_count={joint.random_within_count} "
+            f"state_independent_count={joint.state_independent_count}",
             flush=True,
         )
+        if joint.state_independent_count:
+            print(
+                "[sage-globalkl] fixed count schedule: "
+                + str(
+                    [
+                        [int(start), [float(p) for p in probs]]
+                        for start, probs in joint.count_schedule
+                    ]
+                ),
+                flush=True,
+            )
         logger.write(
             {
                 "phase": "sage_joint_explore",
@@ -1014,6 +1034,15 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
                 "sage/joint_exclude_greedy": float(joint.exclude_greedy),
                 "sage/joint_q_weight": joint.q_weight,
                 "sage/joint_random_within_count": float(joint.random_within_count),
+                "sage/joint_state_independent_count": float(
+                    joint.state_independent_count
+                ),
+                "sage/joint_count_schedule": str(
+                    [
+                        [int(start), [float(p) for p in probs]]
+                        for start, probs in joint.count_schedule
+                    ]
+                ),
                 "sage/explore_top_k": float(learner.explore_top_k),
                 "sage/explore_exclude_greedy": float(learner.explore_exclude_greedy),
             },
