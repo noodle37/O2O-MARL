@@ -74,6 +74,7 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         sequential_explore: bool = False,
         explore_mode: str = "uniform",
         explore_top_k: int = 0,
+        explore_exclude_greedy: bool = False,
         prior_mix_beta_start: float = 0.5,
         prior_mix_beta_end: float = 0.0,
         prior_mix_beta_decay_fraction: float = 1.0,
@@ -94,6 +95,7 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         joint_ref_temperature: float = 1.0,
         joint_exclude_greedy: bool = True,
         joint_q_weight: float = 1.0,
+        joint_random_within_count: bool = False,
         device: str = "cuda",
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
@@ -148,6 +150,9 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         # positive value restricts the per-agent draw to the k legal actions
         # with the highest Q value.
         self.explore_top_k = int(explore_top_k)
+        # When true the per-agent draw drops the greedy action from the
+        # candidate list, so an exploratory step always changes the action.
+        self.explore_exclude_greedy = bool(explore_exclude_greedy)
         self.prior_mix_beta_start = float(prior_mix_beta_start)
         self.prior_mix_beta_end = float(prior_mix_beta_end)
         self.prior_mix_beta_decay_fraction = float(prior_mix_beta_decay_fraction)
@@ -181,6 +186,7 @@ class _PlainBase(QMIXBase, CQLLossMixin):
             ref_temperature=float(joint_ref_temperature),
             exclude_greedy=bool(joint_exclude_greedy),
             q_weight=float(joint_q_weight),
+            random_within_count=bool(joint_random_within_count),
         )
         self.joint_explore_stats = JointExploreStats()
         # Statistics of the per-agent rule, so the uniform and the top-k arms
@@ -736,6 +742,7 @@ def _variant_learner(
         sequential_explore=bool(block.get("sequential_explore", False)),
         explore_mode=str(block.get("explore_mode", "uniform")),
         explore_top_k=int(block.get("explore_top_k", 0)),
+        explore_exclude_greedy=bool(block.get("explore_exclude_greedy", False)),
         prior_mix_beta_start=float(block.get("prior_mix_beta_start", 0.5)),
         prior_mix_beta_end=float(block.get("prior_mix_beta_end", 0.0)),
         prior_mix_beta_decay_fraction=float(
@@ -766,6 +773,9 @@ def _variant_learner(
         joint_ref_temperature=float(block.get("joint_ref_temperature", 1.0)),
         joint_exclude_greedy=bool(block.get("joint_exclude_greedy", True)),
         joint_q_weight=float(block.get("joint_q_weight", 1.0)),
+        joint_random_within_count=bool(
+            block.get("joint_random_within_count", False)
+        ),
         device=str(system.get("device", "cuda")),
     )
     if variant == "decouple":
@@ -984,7 +994,8 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             f"temperature={joint.temperature} score_norm={joint.score_norm} "
             f"unc_mode={joint.unc_mode} unc_beta={joint.unc_beta} "
             f"ref_temperature={joint.ref_temperature} "
-            f"exclude_greedy={joint.exclude_greedy}",
+            f"exclude_greedy={joint.exclude_greedy} "
+            f"random_within_count={joint.random_within_count}",
             flush=True,
         )
         logger.write(
@@ -1002,7 +1013,26 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
                 "sage/joint_ref_temperature": joint.ref_temperature,
                 "sage/joint_exclude_greedy": float(joint.exclude_greedy),
                 "sage/joint_q_weight": joint.q_weight,
+                "sage/joint_random_within_count": float(joint.random_within_count),
                 "sage/explore_top_k": float(learner.explore_top_k),
+                "sage/explore_exclude_greedy": float(learner.explore_exclude_greedy),
+            },
+            force=True,
+        )
+    else:
+        print(
+            f"[sage-globalkl] exploration: mode={learner.explore_mode} "
+            f"top_k={learner.explore_top_k} "
+            f"exclude_greedy={learner.explore_exclude_greedy}",
+            flush=True,
+        )
+        logger.write(
+            {
+                "phase": "sage_explore_config",
+                "t_env": 0,
+                "sage/explore_mode": learner.explore_mode,
+                "sage/explore_top_k": float(learner.explore_top_k),
+                "sage/explore_exclude_greedy": float(learner.explore_exclude_greedy),
             },
             force=True,
         )

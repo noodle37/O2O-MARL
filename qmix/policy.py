@@ -16,6 +16,7 @@ from qmix.joint_explore import (
     build_joint_candidates,
     exclude_greedy_action,
     joint_scores,
+    matched_count_sample,
 )
 from qmix.prior_mix import (
     masked_softmax,
@@ -391,6 +392,13 @@ class EvalPolicyMixin:
         if top_k > 0 and int(legal_idx.numel()) > top_k:
             best = torch.topk(q[legal_idx], top_k).indices
             legal_idx = legal_idx[best]
+        exclude_greedy = bool(getattr(self, "explore_exclude_greedy", False))
+        if exclude_greedy and int(legal_idx.numel()) > 1:
+            greedy_local = int(torch.argmax(q[legal_idx]).item())
+            greedy_action = legal_idx[greedy_local]
+            keep = legal_idx[legal_idx != greedy_action]
+            if int(keep.numel()) > 0:
+                legal_idx = keep
         action = int(legal_idx[torch.randint(legal_idx.numel(), (1,))].item())
         return action, int(legal_idx.numel())
 
@@ -768,6 +776,10 @@ class EvalPolicyMixin:
                 # support of the exploratory distribution.
                 scores = exclude_greedy_action(scores, greedy_index)
             index, probs = boltzmann_sample(scores, settings.temperature)
+            if settings.random_within_count:
+                index, probs = matched_count_sample(
+                    scores, cand_actions, greedy_actions, settings.temperature
+                )
             chosen = cand_actions[index]
             actions = {agent: int(chosen[i]) for i, agent in enumerate(agents)}
             n_changed = int((chosen != greedy_actions).sum().item())
@@ -778,6 +790,10 @@ class EvalPolicyMixin:
             if stats is not None:
                 safe = probs.clamp_min(1e-12)
                 entropy = float((-(safe * safe.log()).sum()).item())
+                changed_hist = {
+                    f"n_changed_eq_{k}": 1.0 if n_changed == k else 0.0
+                    for k in range(1, n_agents + 1)
+                }
                 stats.record(
                     steps=1.0,
                     triggered=1.0,
@@ -794,6 +810,7 @@ class EvalPolicyMixin:
                     else 0.0,
                     product_mode=1.0 if cand_mode == "topk_product" else 0.0,
                     greedy_hit=1.0 if index == greedy_index else 0.0,
+                    **changed_hist,
                 )
             if trace is not None:
                 trace["chosen_q"] = [

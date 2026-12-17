@@ -294,6 +294,11 @@ def run_online(cfg: Dict[str, Any], offline_ckpt: Optional[str] = None) -> None:
 
             run_variant_online(cfg, variant)
             return
+        if variant == "posterior":
+            from sage.posterior import run_posterior_online
+
+            run_posterior_online(cfg)
+            return
         if variant not in ("base", "lean"):
             raise ValueError(f"Unknown SAGE variant: {variant}")
         from sage.runner import run_sage_online

@@ -231,6 +231,48 @@ def check_topk_sampling() -> None:
     )
 
 
+def check_exclude_greedy_sampling() -> None:
+    """Excluding the greedy action makes every triggered draw change the action."""
+    from qmix.policy import EvalPolicyMixin
+
+    q_masked, legal = make_inputs(3, 6, seed=5)
+    q_values = q_masked.clone()
+    q_values[0, 0] = -1e9
+    legal_idx = torch.nonzero(legal[0], as_tuple=False).squeeze(-1)
+    greedy = int(legal_idx[torch.argmax(q_values[0][legal_idx])].item())
+    top2 = set(
+        legal_idx[torch.topk(q_values[0][legal_idx], 2).indices].tolist()
+    )
+    expected_top2 = top2 - {greedy}
+
+    class _Stub:
+        explore_top_k = 2
+        explore_exclude_greedy = True
+
+    stub = _Stub()
+    for _ in range(200):
+        action, n_options = EvalPolicyMixin._sample_explore_action(
+            stub, q_values[0], legal[0]
+        )
+        assert action in expected_top2, (action, sorted(expected_top2))
+        assert action != greedy, action
+        assert n_options == 1, n_options
+    stub.explore_top_k = 0
+    seen = set()
+    for _ in range(400):
+        action, n_options = EvalPolicyMixin._sample_explore_action(
+            stub, q_values[0], legal[0]
+        )
+        assert action != greedy, action
+        assert n_options == int(legal[0].sum()) - 1, n_options
+        seen.add(action)
+    assert seen == set(legal_idx.tolist()) - {greedy}, (seen, greedy)
+    print(
+        "[ok] exclude-greedy sampling: triggered top-k and full-legal draws "
+        "never return the greedy action"
+    )
+
+
 def main() -> int:
     check_candidate_set()
     check_monotone_mixer()
@@ -240,6 +282,7 @@ def main() -> int:
     check_greedy_exclusion()
     check_score_decomposition()
     check_topk_sampling()
+    check_exclude_greedy_sampling()
     print("all joint exploration checks passed")
     return 0
 

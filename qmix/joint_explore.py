@@ -75,6 +75,12 @@ class JointExploreSettings:
                       alone, and with q_weight = 0 and unc_beta = 0 every
                       candidate gets the same score, so the draw is uniform
                       over the candidate set.
+    random_within_count
+                      when true, the candidate count-group probabilities are
+                      computed from the same Boltzmann scores, one count k is
+                      drawn from the group probabilities, and the executed
+                      joint action is then drawn uniformly among candidates
+                      that change exactly k agents.
     """
 
     top_k: int = 2
@@ -88,6 +94,7 @@ class JointExploreSettings:
     ref_temperature: float = 1.0
     exclude_greedy: bool = True
     q_weight: float = 1.0
+    random_within_count: bool = False
 
     def __post_init__(self) -> None:
         if self.top_k < 1:
@@ -127,6 +134,7 @@ class JointExploreSettings:
             ref_temperature=float(block.get("joint_ref_temperature", 1.0)),
             exclude_greedy=bool(block.get("joint_exclude_greedy", True)),
             q_weight=float(block.get("joint_q_weight", 1.0)),
+            random_within_count=bool(block.get("joint_random_within_count", False)),
         )
 
 
@@ -284,3 +292,42 @@ def boltzmann_sample(
     probs = torch.softmax(scores / max(float(temperature), 1e-6), dim=0)
     index = int(torch.multinomial(probs, 1).item())
     return index, probs
+
+
+def matched_count_sample(
+    scores: torch.Tensor,
+    cand_actions: torch.Tensor,
+    greedy_actions: torch.Tensor,
+    temperature: float,
+) -> Tuple[int, torch.Tensor]:
+    """Draw k by the candidate-count mass then draw uniformly inside that k.
+
+    The group probabilities of the number of changed agents are computed from
+    the Boltzmann distribution over the candidate scores; the executed joint
+    action is then uniform over the candidates with the drawn number of
+    changed agents.
+    """
+    probs = torch.softmax(scores / max(float(temperature), 1e-6), dim=0)
+    counts = (cand_actions != greedy_actions.unsqueeze(0)).sum(dim=1)
+    n_agents = int(cand_actions.shape[1])
+    group = torch.zeros(n_agents + 1, dtype=probs.dtype, device=probs.device)
+    group.scatter_add_(0, counts.to(dtype=torch.long), probs)
+    total = group.sum()
+    if float(total.item()) <= 0.0:
+        group = torch.full_like(group, 1.0 / float(group.numel()))
+    else:
+        group = group / total
+    k = int(torch.multinomial(group, 1).item())
+    members = torch.nonzero(counts == k, as_tuple=False).squeeze(-1)
+    if int(members.numel()) == 0:
+        index = int(torch.argmax(probs).item())
+    else:
+        pick = int(torch.randint(members.numel(), (1,), device=probs.device).item())
+        index = int(members[pick].item())
+    final_probs = torch.zeros_like(probs)
+    for value in torch.unique(counts):
+        mask = counts == value
+        size = int(mask.sum().item())
+        if size > 0:
+            final_probs[mask] = group[int(value.item())] / float(size)
+    return index, final_probs
