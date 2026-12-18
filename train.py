@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
+import signal
 import sys
 
 from omegaconf import OmegaConf
@@ -63,7 +65,18 @@ def main() -> None:
         raise ValueError(f"Unknown phase {phase}")
 
 
+def _install_crash_diagnostics() -> None:
+    """Dump Python stacks on native crashes and turn SIGTERM into cleanup."""
+    faulthandler.enable(all_threads=True)
+
+    def _handle_sigterm(signum: int, frame) -> None:
+        raise SystemExit(128 + int(signum))
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+
 if __name__ == "__main__":
+    _install_crash_diagnostics()
     try:
         main()
     except KeyboardInterrupt:

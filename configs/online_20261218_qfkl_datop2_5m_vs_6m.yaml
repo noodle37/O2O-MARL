@@ -1,0 +1,93 @@
+# Quality-Aware Forward KL (QFKL) and Decision-Aware Independent Top-2
+# (DA-Top2) 2x2 factorial screening, SMAC 5m_vs_6m, CFCQL Medium, seed 1.
+#
+# Protocol (aligned with consolidated_experiments_20261218.md):
+#   1,000,000 env steps, 32 greedy evaluation episodes every 20,000 steps,
+#   eval_env_seed=424242, Global Forward KL with protection_weight 1.0->0.1,
+#   offline_fraction 0.5->0.1, epsilon 1.0->0.05 over 100k steps.
+#
+# Arm-specific settings are passed as train.py overrides by
+# scripts/launch_qfkl_datop2_20261218.sh:
+#   Arm 1 baseline : defaults below (Global KL + Independent Top-2)
+#   Arm 2 QFKL     : sage.kl_quality_weight=true
+#   Arm 3 DA-Top2  : sage.explore_mode=da_indep_top2
+#   Arm 4 both     : both overrides
+#
+# Offline base:
+#   checkpoints/cfcql_offline_rerun_20261207/5m_vs_6m/seed1/offline/ovmse_paper_seed1_best.pt
+system_name: "QFKL-DATop2 5m_vs_6m Medium seed1"
+seed: 1
+wandb_project: og-marl
+phase: online
+learner_type: sage
+t_max: 1000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 20000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/qfkl_datop2_20261218/arm1_global_indep_top2_5m_vs_6m/seed1
+behaviour_cache_dir: checkpoints/cfcql_offline_rerun_20261207/5m_vs_6m/seed1/offline/behaviour
+checkpoint_path: checkpoints/cfcql_offline_rerun_20261207/5m_vs_6m/seed1/offline/ovmse_paper_seed1_best.pt
+log_path: logs/qfkl_datop2_20261218/arm1_global_indep_top2_5m_vs_6m/online.jsonl
+eval_env_seed: 424242
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: true
+  cql_weight: 50.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  device: cuda
+  data_device: cpu
+sage:
+  variant: globalkl
+  kl_mode: global
+  reference_mode: teacher
+  eval_feedback: false
+  alpha: 1.0
+  offline_fraction_start: 0.5
+  offline_fraction_end: 0.1
+  early_fraction: 0.2
+  protection_weight_start: 1.0
+  protection_weight_end: 0.1
+  late_fraction: 0.5
+  degrading_delta: -0.02
+  plateau_delta: 0.005
+  # Quality-Aware Forward KL (disabled by default = Global Forward KL).
+  kl_quality_weight: false
+  kl_quality_beta: 1.0
+  kl_quality_min_w: 0.1
+  kl_quality_max_w: 3.0
+  # Independent Top-2 baseline (explore_mode uniform + top_k 2 + exclude greedy);
+  # Arm 3/4 switch explore_mode to da_indep_top2.
+  explore_mode: uniform
+  explore_top_k: 2
+  explore_exclude_greedy: true
+  da_top2_metric: norm_entropy
+  da_top2_temp: 1.0
+  da_top2_floor: 0.05
+  da_top2_gamma: 1.0
+transfer:
+  mode: continue

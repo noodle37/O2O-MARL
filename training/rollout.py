@@ -264,6 +264,12 @@ def merge_offline_online(
     merged = {}
     for key in off:
         if key not in on:
+            if key == "offline_weight":
+                o = off[key]
+                n = torch.ones(
+                    on["obs"].shape[0], dtype=o.dtype, device=o.device
+                )
+                merged[key] = torch.cat([o, n], dim=0)
             continue
         o = off[key][:, :max_t]
         n = on[key][:, :max_t]

@@ -1,0 +1,89 @@
+# KL-support-boundary de-teacherized joint exploration online training,
+# SMAC 5m_vs_6m, CFCQL Medium, seed 1.
+#
+# Algorithm: standard single-head CTDE QMIX (MarlcRNN + QMixer).  The frozen
+# reference theta_ref is copied from the offline checkpoint; the target theta^-
+# is synced from theta every 200 episodes.  pi_cur and pi_ref are Boltzmann
+# policies over legal actions with alpha = 1.0.  L = L_TD(lambda) + eta(t) *
+# L_distill, where L_distill is the forward per-agent KL on offline rows and
+# eta(t) is the linear schedule below.  cql_weight is 0 so the loss contains
+# only the TD and distillation terms.
+#
+# Offline checkpoint:
+#   checkpoints/cfcql_offline_rerun_20261207/5m_vs_6m/seed1/offline/ovmse_paper_seed1_best.pt
+# Online budget: 3,000,000 env steps; 32 greedy evaluation episodes every
+# 10,000 steps with eval_env_seed 424242.
+system_name: "KL-boundary joint 5m_vs_6m Medium seed1"
+seed: 1
+wandb_project: og-marl
+phase: online
+learner_type: sage
+t_max: 3000000
+buffer_size: 5000
+batch_size: 128
+batch_size_run: 8
+test_interval: 10000
+num_eval_episodes: 32
+save_best_checkpoint: true
+checkpoint_dir: checkpoints/online_20261218_kl_boundary/5m_vs_6m/seed1
+behaviour_cache_dir: checkpoints/cfcql_offline_rerun_20261207/5m_vs_6m/seed1/offline/behaviour
+checkpoint_path: checkpoints/cfcql_offline_rerun_20261207/5m_vs_6m/seed1/offline/ovmse_paper_seed1_best.pt
+log_path: logs/online_20261218_kl_boundary/5m_vs_6m/online.jsonl
+eval_env_seed: 424242
+task:
+  source: cfcql
+  env: smac_v1
+  scenario: 5m_vs_6m
+  dataset: Medium
+system:
+  learning_rate: 0.001
+  linear_layer_dim: 64
+  recurrent_layer_dim: 64
+  mixer_embed_dim: 32
+  mixer_hyper_dim: 64
+  discount: 0.99
+  td_lambda: 0.6
+  target_update_interval: 200
+  grad_norm_clip: 10.0
+  add_agent_id_to_obs: true
+  raw_cql: false
+  moderate_lambda: false
+  cql_weight: 0.0
+  online_cql_weight: 0.0
+  num_ood_actions: 100
+  softmax_temp: 0.5
+  max_behaviour_filled_steps: 500000
+  mixing_ratio: 0.1
+  eps_start: 1.0
+  eps_min: 0.05
+  eps_decay_steps: 100000
+  sequential_explore: false
+  device: cuda
+  data_device: cpu
+sage:
+  # Single-head QMIX + frozen offline teacher + forward global KL on the
+  # offline rows of each mixed batch.
+  variant: globalkl
+  kl_mode: global
+  reference_mode: teacher
+  eval_feedback: false
+  alpha: 1.0
+  offline_fraction_start: 0.5
+  offline_fraction_end: 0.1
+  early_fraction: 0.2
+  protection_weight_start: 1.0
+  protection_weight_end: 0.1
+  late_fraction: 0.5
+  degrading_delta: -0.02
+  plateau_delta: 0.005
+  # KL-support-boundary de-teacherized joint exploration (O(N)):
+  # sample m from p(m), pick m agents with >=2 legal actions, keep top-k
+  # pi_cur actions per deviating agent excluding greedy, sample with
+  # weights proportional to (1 - pi_ref)^beta.
+  explore_mode: boundary_joint
+  boundary_top_k: 3
+  boundary_max_agents: 2
+  boundary_count_probs: [0.5, 0.5]
+  boundary_beta: 1.0
+transfer:
+  mode: continue

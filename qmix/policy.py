@@ -11,8 +11,12 @@ import torch
 import torch.nn.functional as F
 
 from qmix.joint_explore import (
+    BoundaryExploreSettings,
+    DATop2Settings,
     JointExploreSettings,
     boltzmann_sample,
+    boundary_action_support,
+    boundary_teacher_inverse_probs,
     build_joint_candidates,
     exclude_greedy_action,
     joint_scores,
@@ -250,6 +254,14 @@ class EvalPolicyMixin:
             return self._select_actions_joint(
                 observations, legals, eps, state, trace, env_state
             )
+        if eps > 0.0 and explore_mode == "boundary_joint":
+            return self._select_actions_boundary(
+                observations, legals, eps, state, trace, env_state
+            )
+        if eps > 0.0 and explore_mode == "da_indep_top2":
+            return self._select_actions_da_top2(
+                observations, legals, eps, state, trace
+            )
         del env_state
         # The evaluation rollouts run with eps=0 and must stay a pure argmax
         # over the trained policy, so the prior-mix path is only taken when the
@@ -410,6 +422,154 @@ class EvalPolicyMixin:
                 legal_idx = keep
         action = int(legal_idx[torch.randint(legal_idx.numel(), (1,))].item())
         return action, int(legal_idx.numel())
+
+    def _select_actions_da_top2(
+        self,
+        observations: Dict[str, np.ndarray],
+        legals: Dict[str, np.ndarray],
+        eps: float,
+        state: Optional[Dict[str, Any]],
+        trace: Optional[Dict[str, Any]],
+    ) -> Dict[str, int]:
+        """Decision-aware independent Top-2 exploration.
+
+        Each agent independently decides whether to deviate with probability
+        p_i = eps * g_i / sum_j g_j, where g_i = (u_i + floor) ** gamma and u_i
+        is the local decision ambiguity (normalised entropy of the legal-action
+        softmax over online Q_i, or exp(-margin / temp)).  Because the g_i are
+        normalised by their sum over eligible agents, the expected number of
+        triggered agents per step stays eps.  A triggered agent plays its
+        second-highest-Q legal action; every other agent plays the greedy one.
+        """
+        settings = getattr(self, "da_top2_settings", None)
+        if not isinstance(settings, DATop2Settings):
+            raise RuntimeError(
+                "da_indep_top2 exploration needs da_top2_settings on the learner"
+            )
+        if bool(getattr(self, "sequential_explore", False)):
+            raise RuntimeError(
+                "da_indep_top2 exploration cannot be combined with "
+                "sequential_explore"
+            )
+        stats = getattr(self, "da_top2_stats", None)
+        if state is None:
+            rnn_state = self.eval_rnn
+            last_actions = self.eval_last_actions
+        else:
+            rnn_state = state["rnn"]
+            last_actions = state["last"]
+        agents = sorted(observations.keys())
+        n_agents = len(agents)
+        q_rows: List[torch.Tensor] = []
+        greedy_list: List[int] = []
+        second_list: List[int] = []
+        u_list: List[float] = []
+        eligible: List[int] = []
+        with torch.no_grad():
+            for i, agent in enumerate(agents):
+                obs = torch.from_numpy(observations[agent]).float().to(self.device)
+                last_idx = last_actions.get(agent)
+                if last_idx is None:
+                    last_oh = torch.zeros(self.n_actions, device=self.device)
+                else:
+                    last_oh = F.one_hot(
+                        torch.tensor(int(last_idx), device=self.device),
+                        self.n_actions,
+                    ).float()
+                pieces = [obs, last_oh]
+                if self.add_agent_id_to_obs:
+                    pieces.append(
+                        F.one_hot(
+                            torch.tensor(i, device=self.device), self.n_agents
+                        ).float()
+                    )
+                obs_in = torch.cat(pieces, dim=-1).unsqueeze(0)
+                q, rnn_state[agent] = self.q_network(obs_in, rnn_state.get(agent))
+                legal = torch.from_numpy(legals[agent]).bool().to(self.device)
+                q_masked = q[0].masked_fill(~legal, -1e9)
+                greedy = int(q_masked.argmax().item())
+                legal_idx = torch.nonzero(legal, as_tuple=False).squeeze(-1)
+                n_legal = int(legal_idx.numel())
+                other = legal_idx[legal_idx != greedy]
+                if n_legal >= 2 and int(other.numel()) > 0:
+                    second = int(
+                        other[
+                            torch.argmax(q_masked.index_select(0, other))
+                        ].item()
+                    )
+                    if settings.metric == "norm_entropy":
+                        legal_q = q_masked.index_select(0, legal_idx)
+                        probs = F.softmax(
+                            legal_q.float() / settings.temperature, dim=-1
+                        )
+                        safe = probs.clamp_min(1e-12)
+                        entropy = float((-(safe * safe.log()).sum()).item())
+                        u = entropy / float(np.log(n_legal))
+                    else:
+                        margin = float(
+                            (q_masked[greedy] - q_masked[second]).item()
+                        )
+                        u = float(np.exp(-margin / settings.temperature))
+                    u = min(max(u, 0.0), 1.0)
+                    eligible.append(i)
+                else:
+                    u = 0.0
+                    second = greedy
+                second_list.append(second)
+                u_list.append(u)
+                q_rows.append(q_masked)
+                greedy_list.append(greedy)
+
+            p = [0.0] * n_agents
+            if eps > 0.0 and eligible:
+                g = [
+                    (u_list[i] + float(settings.floor))
+                    ** float(settings.gamma)
+                    for i in eligible
+                ]
+                total_g = float(sum(g)) + 1e-8
+                for k, i in enumerate(eligible):
+                    value = float(eps) * g[k] / total_g
+                    p[i] = min(max(value, settings.p_min), settings.p_max)
+
+            actions: Dict[str, int] = {}
+            explored_flags: List[bool] = [False] * n_agents
+            n_changed = 0
+            for i, agent in enumerate(agents):
+                triggered = bool(np.random.rand() < p[i])
+                if triggered:
+                    a = second_list[i]
+                    explored_flags[i] = True
+                else:
+                    a = greedy_list[i]
+                if a != greedy_list[i]:
+                    n_changed += 1
+                last_actions[agent] = a
+                actions[agent] = a
+        if state is not None:
+            state["explored"] = explored_flags
+        if stats is not None and eps > 0.0:
+            u_valid = [u_list[i] for i in eligible]
+            u_mean = float(np.mean(u_valid)) if u_valid else 0.0
+            u_std = float(np.std(u_valid)) if u_valid else 0.0
+            stats.record(
+                triggered=1.0 if n_changed > 0 else 0.0,
+                n_changed=float(n_changed),
+                u_mean=u_mean,
+                u_std=u_std,
+                k0_frac=1.0 if n_changed == 0 else 0.0,
+                k1_frac=1.0 if n_changed == 1 else 0.0,
+                k2_frac=1.0 if n_changed == 2 else 0.0,
+                k3p_frac=1.0 if n_changed >= 3 else 0.0,
+            )
+        if trace is not None:
+            trace["chosen_q"] = [
+                float(q_rows[i][actions[agent]].item())
+                for i, agent in enumerate(agents)
+            ]
+            trace["n_disagree"] = 0
+            trace["n_agents"] = n_agents
+        return actions
 
     def _offline_q_and_greedy(
         self,
@@ -625,6 +785,180 @@ class EvalPolicyMixin:
             trace["n_agents"] = len(chosen_q)
         if state is not None:
             state["explored"] = explored_flags
+        return actions
+
+    def _select_actions_boundary(
+        self,
+        observations: Dict[str, np.ndarray],
+        legals: Dict[str, np.ndarray],
+        eps: float,
+        state: Optional[Dict[str, Any]],
+        trace: Optional[Dict[str, Any]],
+        env_state,
+    ) -> Dict[str, int]:
+        """KL-support-boundary de-teacherized joint exploration (O(N)).
+
+        With probability eps the training rollout deviates from the greedy
+        joint action on a small set of agents.  The number of deviating agents
+        is drawn from the preset distribution p(m), the agents are drawn
+        uniformly without replacement from the agents with at least two legal
+        actions, each deviating agent samples from the top-k pi_cur actions
+        (with the greedy action removed) and the sampling weights are
+        proportional to (1 - pi_ref)^beta.  No Q_tot scoring and no joint
+        candidate enumeration are used.
+        """
+        del env_state
+        settings = getattr(self, "boundary_settings", None)
+        if not isinstance(settings, BoundaryExploreSettings):
+            raise RuntimeError(
+                "boundary_joint exploration needs boundary_settings on the learner"
+            )
+        if bool(getattr(self, "sequential_explore", False)):
+            raise RuntimeError(
+                "boundary_joint exploration cannot be combined with "
+                "sequential_explore"
+            )
+        offline_net = getattr(self, "offline_q_network", None)
+        if state is None:
+            rnn_state = self.eval_rnn
+            last_actions = self.eval_last_actions
+            offline_rnn_state = getattr(self, "eval_frozen_rnn", None)
+        else:
+            rnn_state = state["rnn"]
+            last_actions = state["last"]
+            offline_rnn_state = state.get("offline_rnn")
+        if offline_net is None or offline_rnn_state is None:
+            raise RuntimeError(
+                "boundary_joint exploration needs the frozen offline teacher"
+            )
+        stats = getattr(self, "joint_explore_stats", None)
+        agents = sorted(observations.keys())
+        n_agents = len(agents)
+        q_rows: List[torch.Tensor] = []
+        legal_rows: List[torch.Tensor] = []
+        reference_rows: List[torch.Tensor] = []
+        greedy_list: List[int] = []
+
+        with torch.no_grad():
+            for i, agent in enumerate(agents):
+                obs = torch.from_numpy(observations[agent]).float().to(self.device)
+                last_idx = last_actions.get(agent)
+                if last_idx is None:
+                    last_oh = torch.zeros(self.n_actions, device=self.device)
+                else:
+                    last_oh = F.one_hot(
+                        torch.tensor(int(last_idx), device=self.device),
+                        self.n_actions,
+                    ).float()
+                pieces = [obs, last_oh]
+                if self.add_agent_id_to_obs:
+                    pieces.append(
+                        F.one_hot(
+                            torch.tensor(i, device=self.device), self.n_agents
+                        ).float()
+                    )
+                obs_in = torch.cat(pieces, dim=-1).unsqueeze(0)
+                q, rnn_state[agent] = self.q_network(obs_in, rnn_state.get(agent))
+                legal = torch.from_numpy(legals[agent]).bool().to(self.device)
+                q_masked = q[0].masked_fill(~legal, -1e9)
+                q_ref, offline_rnn_state[agent] = offline_net(
+                    obs_in, offline_rnn_state.get(agent)
+                )
+                q_ref_masked = q_ref[0].masked_fill(~legal, -1e9)
+                q_rows.append(q_masked)
+                legal_rows.append(legal)
+                reference_rows.append(q_ref_masked)
+                greedy_list.append(int(q_masked.argmax().item()))
+
+            greedy_actions = torch.tensor(
+                greedy_list, dtype=torch.long, device=self.device
+            )
+            chosen = greedy_actions.clone()
+            triggered = bool(np.random.rand() < eps)
+            eligible = [
+                i for i in range(n_agents) if int(legal_rows[i].sum().item()) >= 2
+            ]
+            entropy_values: List[float] = []
+            if triggered and eligible:
+                probs_m = settings.count_probs_for(len(eligible))
+                m = int(
+                    torch.multinomial(
+                        torch.tensor(
+                            probs_m, dtype=torch.float32, device=self.device
+                        ),
+                        1,
+                    ).item()
+                ) + 1
+                selected = np.random.choice(
+                    np.asarray(eligible, dtype=np.int64), size=m, replace=False
+                )
+                alpha = float(getattr(self, "alpha", 1.0))
+                for index in selected:
+                    i = int(index)
+                    legal = legal_rows[i]
+                    pi_cur = masked_softmax(q_rows[i], legal, alpha)
+                    candidates = boundary_action_support(
+                        pi_cur, legal, greedy_list[i], settings.top_k
+                    )
+                    if int(candidates.numel()) == 0:
+                        continue
+                    if float(settings.beta) <= 0.0:
+                        probs = torch.full(
+                            (int(candidates.numel()),),
+                            1.0 / float(candidates.numel()),
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                    else:
+                        pi_ref = masked_softmax(reference_rows[i], legal, alpha)
+                        ref_probs = pi_ref.index_select(0, candidates)
+                        probs = boundary_teacher_inverse_probs(
+                            ref_probs, settings.beta
+                        )
+                    local = int(torch.multinomial(probs, 1).item())
+                    chosen[i] = int(candidates[local].item())
+                    entropy_values.append(
+                        float(
+                            (
+                                -(probs * probs.clamp_min(1e-12).log()).sum()
+                            ).item()
+                        )
+                    )
+
+        actions = {agent: int(chosen[i]) for i, agent in enumerate(agents)}
+        n_changed = int((chosen != greedy_actions).sum().item())
+        for agent, action in actions.items():
+            last_actions[agent] = action
+        if state is not None:
+            state["explored"] = [n_changed > 0] * n_agents
+        if stats is not None:
+            changed_hist = {
+                f"n_changed_eq_{k}": 1.0 if n_changed == k else 0.0
+                for k in range(1, n_agents + 1)
+            }
+            stats.record(
+                steps=1.0,
+                triggered=1.0 if triggered else 0.0,
+                fallback=1.0 if (triggered and not eligible) else 0.0,
+                eligible=float(len(eligible)),
+                candidates=float(n_changed),
+                n_changed=float(n_changed),
+                deviated=1.0 if n_changed > 0 else 0.0,
+                entropy=float(np.mean(entropy_values)) if entropy_values else 0.0,
+                qtot_spread=0.0,
+                uncertainty=0.0,
+                product_mode=0.0,
+                greedy_hit=0.0,
+                **changed_hist,
+            )
+        if trace is not None:
+            trace["chosen_q"] = [
+                float(q_rows[i][int(chosen[i])].item()) for i in range(n_agents)
+            ]
+            trace["n_disagree"] = self._reference_disagreement(
+                reference_rows, chosen, n_agents, True
+            )
+            trace["n_agents"] = n_agents
         return actions
 
     def _select_actions_joint(

@@ -96,6 +96,135 @@ def normalize_count_schedule(
 
 
 @dataclass(frozen=True)
+class BoundaryExploreSettings:
+    """Parameters of the KL-support-boundary joint exploration.
+
+    top_k        number of legal actions ranked by pi_cur before the greedy
+                 action is removed from the support; must be at least 3.
+    max_agents   maximum number of agents that may deviate in one triggered
+                 step (m_max >= 1).
+    count_probs  preset distribution p(m) over m = 1..max_agents; an empty
+                 tuple yields the uniform distribution over 1..max_agents.
+    beta         inverse-teacher exponent (beta >= 0); 0 draws uniformly from
+                 the support and beta > 0 shifts mass towards actions the
+                 frozen teacher assigns low probability.
+    """
+
+    top_k: int = 3
+    max_agents: int = 2
+    count_probs: Tuple[float, ...] = ()
+    beta: float = 1.0
+
+    def __post_init__(self) -> None:
+        if int(self.top_k) < 3:
+            raise ValueError(f"boundary_top_k must be >= 3, got {self.top_k}")
+        if int(self.max_agents) < 1:
+            raise ValueError(
+                f"boundary_max_agents must be >= 1, got {self.max_agents}"
+            )
+        raw = self.count_probs
+        if raw is None or len(raw) == 0:
+            probs = tuple(1.0 / self.max_agents for _ in range(self.max_agents))
+        else:
+            probs = tuple(float(p) for p in raw)
+            if len(probs) != int(self.max_agents):
+                raise ValueError(
+                    "boundary_count_probs must have boundary_max_agents="
+                    f"{self.max_agents} entries, got {len(probs)}"
+                )
+            if any(p < 0.0 for p in probs):
+                raise ValueError("boundary_count_probs must be non-negative")
+            total = sum(probs)
+            if total <= 0.0:
+                raise ValueError("boundary_count_probs must have positive sum")
+            probs = tuple(p / total for p in probs)
+        if float(self.beta) < 0.0:
+            raise ValueError(f"boundary_beta must be >= 0, got {self.beta}")
+        object.__setattr__(self, "count_probs", probs)
+
+    def count_probs_for(self, n_eligible: int) -> Tuple[float, ...]:
+        """Distribution over m = 1..min(max_agents, n_eligible)."""
+        m_cap = max(0, min(int(self.max_agents), int(n_eligible)))
+        if m_cap <= 0:
+            return ()
+        probs = self.count_probs[:m_cap]
+        total = sum(probs)
+        if total <= 0.0:
+            return tuple(1.0 / m_cap for _ in range(m_cap))
+        return tuple(p / total for p in probs)
+
+
+@dataclass(frozen=True)
+class DATop2Settings:
+    """Parameters of Decision-Aware Independent Top-2 exploration.
+
+    metric       "norm_entropy" uses the normalised Shannon entropy of the
+                 per-agent softmax(Q / temperature) over legal actions;
+                 "margin_exp" uses exp(-(Q_first - Q_second) / temperature).
+    temperature  softmax temperature (or margin scale) of the local ambiguity.
+    floor        eta, the additive floor inside (u + eta) ** gamma.
+    gamma        sharpness exponent of the modulation factor.
+    p_min/p_max  clipping bounds of the per-agent trigger probability.
+    """
+
+    metric: str = "norm_entropy"
+    temperature: float = 1.0
+    floor: float = 0.05
+    gamma: float = 1.0
+    p_min: float = 0.0
+    p_max: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.metric not in ("norm_entropy", "margin_exp"):
+            raise ValueError(f"unknown da_top2_metric {self.metric!r}")
+        if float(self.temperature) <= 0.0:
+            raise ValueError(
+                f"da_top2_temp must be positive, got {self.temperature}"
+            )
+        if float(self.floor) < 0.0:
+            raise ValueError(f"da_top2_floor must be >= 0, got {self.floor}")
+        if float(self.gamma) < 0.0:
+            raise ValueError(f"da_top2_gamma must be >= 0, got {self.gamma}")
+        if float(self.p_min) < 0.0 or float(self.p_max) > 1.0:
+            raise ValueError("da_top2 p_min/p_max must lie in [0, 1]")
+        if float(self.p_min) > float(self.p_max):
+            raise ValueError("da_top2 p_min must not exceed p_max")
+
+
+def boundary_action_support(
+    pi_cur: torch.Tensor,
+    legal: torch.Tensor,
+    greedy_action: int,
+    top_k: int,
+) -> torch.Tensor:
+    """Top-k legal actions under pi_cur with the greedy action removed."""
+    legal_idx = torch.nonzero(legal, as_tuple=False).squeeze(-1)
+    if legal_idx.numel() == 0:
+        return legal_idx
+    k_eff = max(1, min(int(top_k), int(legal_idx.numel())))
+    values = pi_cur.index_select(0, legal_idx)
+    top_local = torch.topk(values, k_eff).indices
+    top = legal_idx.index_select(0, top_local)
+    return top[top != int(greedy_action)]
+
+
+def boundary_teacher_inverse_probs(
+    ref_probs: torch.Tensor, beta: float
+) -> torch.Tensor:
+    """Normalised (1 - pi_ref)^beta weights; beta=0 is uniform."""
+    n = int(ref_probs.numel())
+    if n == 0:
+        return ref_probs.new_zeros(0)
+    if float(beta) <= 0.0:
+        return torch.full_like(ref_probs, 1.0 / float(n))
+    weights = (1.0 - ref_probs).clamp_min(1e-12).pow(float(beta))
+    total = weights.sum()
+    if not float(total.item()) > 0.0:
+        return torch.full_like(ref_probs, 1.0 / float(n))
+    return weights / total
+
+
+@dataclass(frozen=True)
 class JointExploreSettings:
     """Parameters of the joint-action exploration.
 

@@ -298,6 +298,10 @@ def save_resume_state(
         "target_q_network": system.target_q_network.state_dict(),
         "target_mixer": system.target_mixer.state_dict(),
         "training_step_ctr": int(getattr(system, "training_step_ctr", 0)),
+        "episode_counter": int(getattr(system, "episode_counter", 0)),
+        "last_target_update_episode": int(
+            getattr(system, "last_target_update_episode", 0)
+        ),
         "t_env": int(t_env),
     }
     if hasattr(system, "state_dicts"):
@@ -309,7 +313,14 @@ def save_resume_state(
     if rng is not None:
         payload["rng_state"] = rng.bit_generator.state
     payload["extra"] = dict(extra or {})
-    torch.save(payload, path)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     print(f"Saved resume state to {path} (t_env={int(t_env)})")
     return path
 
@@ -341,6 +352,12 @@ def load_resume_state(
         optimizer.load_state_dict(payload["optimizer"])
     if "training_step_ctr" in payload:
         system.training_step_ctr = int(payload["training_step_ctr"])
+    if "episode_counter" in payload:
+        system.episode_counter = int(payload["episode_counter"])
+    if "last_target_update_episode" in payload:
+        system.last_target_update_episode = int(
+            payload["last_target_update_episode"]
+        )
     if hasattr(system, "load_fsr_state"):
         system.load_fsr_state(payload)
     if hasattr(system, "load_offline_state"):

@@ -11,7 +11,9 @@ have moved from the offline reference policy.
 
 from __future__ import annotations
 
+import atexit
 import copy
+import os
 from collections import deque
 from typing import Any, Dict, Optional
 
@@ -36,11 +38,21 @@ from sage.runner import (
     _seed,
 )
 from data.vault_dataset import EpisodeDataset, print_dataset_stats
-from qmix.joint_explore import JointExploreSettings, JointExploreStats
+from qmix.joint_explore import (
+    BoundaryExploreSettings,
+    DATop2Settings,
+    JointExploreSettings,
+    JointExploreStats,
+)
 from training.evaluation import evaluate
 from training.factory import load_vault_dataset, make_env, make_logger
 from training.rollout import collect_parallel, merge_offline_online, stack_episodes
-from utils.checkpoint import load_qmix_checkpoint, save_qmix_checkpoint
+from utils.checkpoint import (
+    load_qmix_checkpoint,
+    load_resume_state,
+    save_qmix_checkpoint,
+    save_resume_state,
+)
 from utils.paths import resolve_path
 
 
@@ -98,6 +110,14 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         joint_random_within_count: bool = False,
         joint_state_independent_count: bool = False,
         joint_count_schedule: Optional[Any] = None,
+        boundary_top_k: int = 3,
+        boundary_max_agents: int = 2,
+        boundary_count_probs: Optional[Any] = None,
+        boundary_beta: float = 1.0,
+        da_top2_metric: str = "norm_entropy",
+        da_top2_temp: float = 1.0,
+        da_top2_floor: float = 0.05,
+        da_top2_gamma: float = 1.0,
         device: str = "cuda",
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
@@ -193,6 +213,23 @@ class _PlainBase(QMIXBase, CQLLossMixin):
             count_schedule=joint_count_schedule,
         )
         self.joint_explore_stats = JointExploreStats()
+        # KL-support-boundary de-teacherized joint exploration settings, read
+        # by the "boundary_joint" mode of qmix/policy.py.
+        self.boundary_settings = BoundaryExploreSettings(
+            top_k=int(boundary_top_k),
+            max_agents=int(boundary_max_agents),
+            count_probs=boundary_count_probs,
+            beta=float(boundary_beta),
+        )
+        # Decision-aware independent Top-2 exploration settings, read by the
+        # "da_indep_top2" mode of qmix/policy.py.
+        self.da_top2_settings = DATop2Settings(
+            metric=str(da_top2_metric),
+            temperature=float(da_top2_temp),
+            floor=float(da_top2_floor),
+            gamma=float(da_top2_gamma),
+        )
+        self.da_top2_stats = JointExploreStats("da_top2")
         # Statistics of the per-agent rule, so the uniform and the top-k arms
         # record the same quantities as the joint arm.
         self.agent_explore_stats = JointExploreStats("agent")
@@ -202,6 +239,7 @@ class _PlainBase(QMIXBase, CQLLossMixin):
         out = dict(self.prior_mix_stats.report())
         out.update(self.joint_explore_stats.report())
         out.update(self.agent_explore_stats.report())
+        out.update(self.da_top2_stats.report())
         pairing = getattr(self, "pairing_stats", None)
         if pairing is not None:
             out.update(pairing.report())
@@ -601,16 +639,62 @@ class TeammateGateLearner(_PlainBase):
         return stats
 
 
+def _offline_trajectory_weights(
+    dataset: EpisodeDataset,
+    *,
+    gamma: float,
+    beta: float,
+    min_w: float,
+    max_w: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Trajectory-level Quality-Aware Forward KL weights.
+
+    G_tau is the discounted initial return of each offline trajectory.  The
+    exponential weights are clipped to [min_w, max_w] and normalised so that
+    their mean over the full dataset is 1.
+    """
+    reward = dataset.reward[..., 0].float()
+    filled = dataset.filled[..., 0].float()
+    horizon = int(reward.shape[1])
+    discounts = torch.pow(
+        torch.tensor(float(gamma), dtype=torch.float32, device=reward.device),
+        torch.arange(horizon, dtype=torch.float32, device=reward.device),
+    )
+    returns = (reward * filled * discounts).sum(dim=1)
+    mu = returns.mean()
+    sigma = (
+        returns.std(unbiased=False)
+        if int(returns.numel()) > 1
+        else torch.zeros_like(mu)
+    )
+    centred = (returns - mu) / (
+        float(beta) * torch.clamp(sigma, min=1e-6)
+    )
+    weights = torch.exp(centred).clamp(min=float(min_w), max=float(max_w))
+    weights = weights / weights.mean().clamp(min=1e-12)
+    return weights.to(device=device, dtype=torch.float32)
+
+
 class GlobalKLLearner(_PlainBase):
     """Skill-free CFCQL base with a global offline-KL protection.
 
     No discovery, no skill replay, no contradiction signal. The protection is a
     single masked mean of the reference KL over all offline transitions; kl_mode
-    "none" disables it entirely.
+    "none" disables it entirely.  With kl_quality_weight=True the offline
+    transitions are weighted by their trajectory return weight.
     """
 
     def __init__(
-        self, *, kl_mode: str = "global", reference_mode: str = "teacher", **kwargs: Any
+        self,
+        *,
+        kl_mode: str = "global",
+        reference_mode: str = "teacher",
+        kl_quality_weight: bool = False,
+        kl_quality_beta: float = 1.0,
+        kl_quality_min_w: float = 0.1,
+        kl_quality_max_w: float = 3.0,
+        **kwargs: Any,
     ):
         super().__init__(**kwargs)
         if kl_mode not in ("global", "none"):
@@ -621,6 +705,11 @@ class GlobalKLLearner(_PlainBase):
         # "teacher" is the frozen offline network; "uniform" spreads the
         # reference mass evenly over the legal actions of each agent.
         self.reference_mode = reference_mode
+        self.kl_quality_weight = bool(kl_quality_weight)
+        self.kl_quality_beta = float(kl_quality_beta)
+        self.kl_quality_min_w = float(kl_quality_min_w)
+        self.kl_quality_max_w = float(kl_quality_max_w)
+        self.offline_trajectory_weights: Optional[torch.Tensor] = None
         self._last_protection_stats: Dict[str, float] = {}
 
     def _protection_loss(
@@ -655,8 +744,23 @@ class GlobalKLLearner(_PlainBase):
         offline_rows = torch.zeros(batch["obs"].shape[0], device=self.device)
         offline_rows[:offline_bs] = 1.0
         base_mask = mask[..., 0] * offline_rows.unsqueeze(1)
-        loss = (kl[:, :-1] * base_mask).sum() / base_mask.sum().clamp(min=1.0)
-        stats = {"sage/protection_kl_global": float(loss.detach().item())}
+        offline_weight = batch.get("offline_weight")
+        if self.kl_quality_weight and offline_weight is not None:
+            w = offline_weight.to(device=kl.device, dtype=kl.dtype).view(-1, 1)
+            loss = (kl[:, :-1] * base_mask * w).sum() / base_mask.sum().clamp(
+                min=1.0
+            )
+            weight_cpu = offline_weight.detach().float()
+            stats = {
+                "sage/protection_kl_global": float(loss.detach().item()),
+                "sage/qfkl_weight_mean": float(weight_cpu.mean().item()),
+                "sage/qfkl_weight_std": float(
+                    weight_cpu.std(unbiased=False).item()
+                ),
+            }
+        else:
+            loss = (kl[:, :-1] * base_mask).sum() / base_mask.sum().clamp(min=1.0)
+            stats = {"sage/protection_kl_global": float(loss.detach().item())}
         self._last_protection_stats = stats
         return loss, stats
 
@@ -784,6 +888,14 @@ def _variant_learner(
             block.get("joint_state_independent_count", False)
         ),
         joint_count_schedule=block.get("joint_count_schedule"),
+        boundary_top_k=int(block.get("boundary_top_k", 3)),
+        boundary_max_agents=int(block.get("boundary_max_agents", 2)),
+        boundary_count_probs=block.get("boundary_count_probs"),
+        boundary_beta=float(block.get("boundary_beta", 1.0)),
+        da_top2_metric=str(block.get("da_top2_metric", "norm_entropy")),
+        da_top2_temp=float(block.get("da_top2_temp", 1.0)),
+        da_top2_floor=float(block.get("da_top2_floor", 0.05)),
+        da_top2_gamma=float(block.get("da_top2_gamma", 1.0)),
         device=str(system.get("device", "cuda")),
     )
     if variant == "decouple":
@@ -806,8 +918,32 @@ def _variant_learner(
         learner = GlobalKLLearner(
             kl_mode=str(block.get("kl_mode", "global")),
             reference_mode=str(block.get("reference_mode", "teacher")),
+            kl_quality_weight=bool(block.get("kl_quality_weight", False)),
+            kl_quality_beta=float(block.get("kl_quality_beta", 1.0)),
+            kl_quality_min_w=float(block.get("kl_quality_min_w", 0.1)),
+            kl_quality_max_w=float(block.get("kl_quality_max_w", 3.0)),
             **common,
         )
+        if learner.kl_quality_weight and learner.kl_mode != "none":
+            learner.offline_trajectory_weights = _offline_trajectory_weights(
+                dataset,
+                gamma=learner.gamma,
+                beta=learner.kl_quality_beta,
+                min_w=learner.kl_quality_min_w,
+                max_w=learner.kl_quality_max_w,
+                device=learner.device,
+            )
+            w = learner.offline_trajectory_weights
+            print(
+                f"[sage-globalkl] QFKL weights: beta={learner.kl_quality_beta} "
+                f"min_w={learner.kl_quality_min_w} "
+                f"max_w={learner.kl_quality_max_w} "
+                f"mean={float(w.mean().item()):.4f} "
+                f"std={float(w.std(unbiased=False).item()):.4f} "
+                f"min={float(w.min().item()):.4f} "
+                f"max={float(w.max().item()):.4f}",
+                flush=True,
+            )
     else:
         raise ValueError(f"Unknown SAGE variant: {variant}")
     _attach_pairing(learner, cfg, dataset)
@@ -845,6 +981,24 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
     envs = [make_env(cfg, seed=int(cfg["seed"]) + i) for i in range(batch_size_run)]
     eval_env_seed = int(cfg.get("eval_env_seed", 0) or 0)
     eval_env = make_env(cfg, seed=eval_env_seed) if eval_env_seed > 0 else envs[0]
+    tracked_envs = envs + ([eval_env] if eval_env is not envs[0] else [])
+    envs_closed = False
+
+    def _close_envs() -> None:
+        nonlocal envs_closed
+        if envs_closed:
+            return
+        envs_closed = True
+        for env in tracked_envs:
+            close = getattr(env, "close", None)
+            if close is None:
+                continue
+            try:
+                close()
+            except Exception:
+                pass
+
+    atexit.register(_close_envs)
     rng = np.random.default_rng(int(cfg["seed"]) + 1)
     online_buffer = deque(maxlen=int(cfg.get("buffer_size", 5000)))
     instrument = bool(block.get("instrument", False))
@@ -904,6 +1058,18 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
     last_test_t = -test_interval
     best_return = float("-inf")
     checkpoint_dir = resolve_path(cfg.get("checkpoint_dir"))
+    resume_enabled = bool(cfg.get("resume", True))
+    resume_path = (
+        os.path.join(
+            checkpoint_dir,
+            f"sage_{variant}_online_seed{cfg['seed']}_last.pt",
+        )
+        if checkpoint_dir
+        else ""
+    )
+    resume_every = int(block.get("resume_every_steps", 0) or 0)
+    if resume_every <= 0:
+        resume_every = test_interval if test_interval > 0 else 10_000
     learner.batch_size_run = batch_size_run
     envelope = learner.envelope if variant == "decouple" else _envelope(block)
     if variant == "teammate":
@@ -984,12 +1150,23 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             flush=True,
         )
     if variant == "globalkl":
-        print(f"[sage-globalkl] kl_mode={learner.kl_mode}", flush=True)
+        print(
+            f"[sage-globalkl] kl_mode={learner.kl_mode} "
+            f"kl_quality_weight={learner.kl_quality_weight} "
+            f"kl_quality_beta={learner.kl_quality_beta} "
+            f"kl_quality_min_w={learner.kl_quality_min_w} "
+            f"kl_quality_max_w={learner.kl_quality_max_w}",
+            flush=True,
+        )
         logger.write(
             {
                 "phase": "sage_kl_mode",
                 "t_env": 0,
                 "sage/kl_mode": learner.kl_mode,
+                "sage/kl_quality_weight": float(learner.kl_quality_weight),
+                "sage/kl_quality_beta": learner.kl_quality_beta,
+                "sage/kl_quality_min_w": learner.kl_quality_min_w,
+                "sage/kl_quality_max_w": learner.kl_quality_max_w,
             },
             force=True,
         )
@@ -1048,6 +1225,47 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             },
             force=True,
         )
+    elif str(getattr(learner, "explore_mode", "uniform")) == "da_indep_top2":
+        da = learner.da_top2_settings
+        print(
+            f"[sage-globalkl] DA-Top2 exploration: metric={da.metric} "
+            f"temp={da.temperature} floor={da.floor} gamma={da.gamma}",
+            flush=True,
+        )
+        logger.write(
+            {
+                "phase": "sage_da_top2_explore",
+                "t_env": 0,
+                "sage/explore_mode": "da_indep_top2",
+                "sage/da_top2_metric": da.metric,
+                "sage/da_top2_temp": da.temperature,
+                "sage/da_top2_floor": da.floor,
+                "sage/da_top2_gamma": da.gamma,
+                "sage/da_top2_p_min": da.p_min,
+                "sage/da_top2_p_max": da.p_max,
+            },
+            force=True,
+        )
+    elif str(getattr(learner, "explore_mode", "uniform")) == "boundary_joint":
+        boundary = learner.boundary_settings
+        print(
+            f"[sage-globalkl] boundary joint exploration: top_k={boundary.top_k} "
+            f"max_agents={boundary.max_agents} beta={boundary.beta} "
+            f"count_probs={list(boundary.count_probs)}",
+            flush=True,
+        )
+        logger.write(
+            {
+                "phase": "sage_boundary_explore",
+                "t_env": 0,
+                "sage/explore_mode": "boundary_joint",
+                "sage/boundary_top_k": boundary.top_k,
+                "sage/boundary_max_agents": boundary.max_agents,
+                "sage/boundary_beta": boundary.beta,
+                "sage/boundary_count_probs": str(list(boundary.count_probs)),
+            },
+            force=True,
+        )
     else:
         print(
             f"[sage-globalkl] exploration: mode={learner.explore_mode} "
@@ -1066,13 +1284,89 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             force=True,
         )
 
+    def _capture_rng_state() -> Dict[str, Any]:
+        extra_rng: Dict[str, Any] = {
+            "np_global_rng_state": np.random.get_state(),
+            "torch_rng_state": torch.get_rng_state().cpu(),
+        }
+        if torch.cuda.is_available():
+            extra_rng["cuda_rng_state_all"] = [
+                state.cpu() for state in torch.cuda.get_rng_state_all()
+            ]
+        return extra_rng
+
+    def _restore_rng_state(extra_rng: Dict[str, Any]) -> None:
+        np_state = extra_rng.get("np_global_rng_state")
+        if np_state is not None:
+            np.random.set_state(np_state)
+        torch_state = extra_rng.get("torch_rng_state")
+        if torch_state is not None:
+            torch.set_rng_state(torch_state.to("cpu", torch.uint8))
+        cuda_state = extra_rng.get("cuda_rng_state_all")
+        if cuda_state is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(
+                [state.to("cpu", torch.uint8) for state in cuda_state]
+            )
+
+    if resume_enabled and resume_path and os.path.isfile(resume_path):
+        state = load_resume_state(resume_path, learner, map_location=learner.device)
+        t_env = int(state["t_env"])
+        learner.t_env = t_env
+        resume_extra = state.get("extra") or {}
+        online_updates = int(resume_extra.get("online_updates", online_updates))
+        last_test_t = int(resume_extra.get("last_test_t", t_env))
+        best_return = float(resume_extra.get("best_return", best_return))
+        last_ckpt_t = int(resume_extra.get("last_ckpt_t", last_ckpt_t))
+        if state.get("rng") is not None:
+            rng = state["rng"]
+        if resume_extra.get("envelope"):
+            envelope.load_state_dict(resume_extra["envelope"])
+        _restore_rng_state(resume_extra)
+        print(
+            f"[sage-{variant}] online resumes from {resume_path} at t_env={t_env} "
+            f"updates={online_updates} best_return={best_return}",
+            flush=True,
+        )
+        logger.write(
+            {
+                "phase": f"sage_{variant}_online_resume",
+                "t_env": t_env,
+                "transfer/mode": f"sage_{variant}",
+                "sage/resume_t_env": float(t_env),
+            },
+            force=True,
+        )
+    last_resume_t = t_env
+
+    def save_resume(phase: str) -> None:
+        if not (resume_enabled and resume_path):
+            return
+        extra: Dict[str, Any] = {
+            "seed": int(cfg["seed"]),
+            "variant": variant,
+            "phase": phase,
+            "best_return": float(best_return),
+            "online_updates": int(online_updates),
+            "last_test_t": int(last_test_t),
+            "last_ckpt_t": int(last_ckpt_t),
+            "envelope": envelope.state_dict(),
+        }
+        extra.update(_capture_rng_state())
+        save_resume_state(
+            resume_path,
+            learner,
+            t_env=t_env,
+            rng=rng,
+            extra=extra,
+        )
+
     def protection_at(t: int) -> float:
         if variant == "teammate":
             return constant_protection
         return envelope.protection_weight(t, t_max)
 
     def run_evaluation(phase: str) -> None:
-        nonlocal best_return
+        nonlocal best_return, last_resume_t
         evaluation = evaluate(eval_env, learner, num_eval, t_env, cfg)
         envelope.update(float(evaluation["evaluation/win_rate"]), t_env, t_max)
         logger.write(
@@ -1098,6 +1392,9 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
                 extra={"seed": int(cfg["seed"]), "t_env": t_env, "phase": phase},
                 default_name=f"sage_{variant}_online_seed{cfg['seed']}_best.pt",
             )
+        if resume_enabled and resume_path:
+            save_resume(phase)
+            last_resume_t = t_env
 
     while t_env < t_max and (stop_at is None or t_env < stop_at):
         if test_interval > 0 and t_env - last_test_t >= test_interval:
@@ -1155,7 +1452,27 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
                     probabilities = replay.probabilities(learner.skill_weights, rho_min)
                     offline_batch = replay.sample(offline_bs, probabilities, rng, learner.device)
             else:
-                offline_batch = dataset.sample(offline_bs, rng, device=learner.device)
+                trajectory_weights = getattr(
+                    learner, "offline_trajectory_weights", None
+                )
+                if trajectory_weights is not None:
+                    n_draw = min(offline_bs, dataset.n_episodes)
+                    idx = rng.choice(
+                        dataset.n_episodes, size=n_draw, replace=False
+                    )
+                    offline_batch = dataset.sample_indices(
+                        idx, device=learner.device
+                    )
+                    weight_idx = torch.as_tensor(
+                        idx, device=trajectory_weights.device, dtype=torch.long
+                    )
+                    offline_batch["offline_weight"] = trajectory_weights[
+                        weight_idx
+                    ].to(learner.device)
+                else:
+                    offline_batch = dataset.sample(
+                        offline_bs, rng, device=learner.device
+                    )
             train_batch = merge_offline_online(offline_batch, online_batch, fraction)
         else:
             train_batch = online_batch
@@ -1191,6 +1508,14 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             row = row | accumulator.summary()
             accumulator.reset()
         logger.write(row, force=force_log)
+        if (
+            resume_enabled
+            and resume_path
+            and resume_every > 0
+            and t_env - last_resume_t >= resume_every
+        ):
+            save_resume(f"sage_{variant}_online")
+            last_resume_t = t_env
         if ckpt_every > 0 and checkpoint_dir and t_env - last_ckpt_t >= ckpt_every:
             last_ckpt_t = t_env
             save_qmix_checkpoint(
@@ -1226,9 +1551,12 @@ def run_variant_online(cfg: Dict[str, Any], variant: str) -> None:
             },
             default_name=f"sage_{variant}_online_seed{cfg['seed']}.pt",
         )
+    if resume_enabled and resume_path:
+        save_resume(f"sage_{variant}_online_final")
     if harvest is not None:
         path = harvest.save()
         print(f"[sage-{variant}] harvest saved: {path} ({harvest.seen} episodes seen)", flush=True)
+    _close_envs()
     print(
         f"[sage-{variant}] online complete t_env={t_env} best_return={best_return}",
         flush=True,
